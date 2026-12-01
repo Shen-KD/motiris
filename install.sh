@@ -77,11 +77,30 @@ verify_archive_members() {
   archive=$1 kind=$2
   members=$(tar tzf "$archive") || die "cannot list $archive"
   if [ "$kind" = main ]; then
-    [ "$members" = motiris ] || die "unexpected main archive members; refusing extraction"
+    exact_members=motiris
   else
-    [ "$members" = "context_compaction/context_compaction.so
-context_compaction/SKILL.md" ] || die "unexpected plugin archive members; refusing extraction"
+    exact_members="context_compaction/context_compaction.so
+context_compaction/SKILL.md"
   fi
+  # Exact member-name whitelist: refuses duplicate, nested, absolute,
+  # traversing and smuggled members (such as a forged checksum file).
+  [ "$members" = "$exact_members" ] || die "unexpected $kind archive members; refusing extraction"
+  # Member types, before any extraction: tar's verbose listing is not
+  # byte-portable, so only the leading permission field is used and any
+  # doubt (missing column, link/fifo/device/directory members) fails closed.
+  detail=$(tar tvzf "$archive") || die "cannot inspect $archive"
+  lines=$(printf '%s\n' "$members" | wc -l | tr -d ' ')
+  verbose_lines=$(printf '%s\n' "$detail" | wc -l | tr -d ' ')
+  [ "$verbose_lines" -eq "$lines" ] || die "$kind archive member listing inconsistent"
+  # grep returns 1 when every member is regular (nothing selected); the ||
+  # true keeps errexit out of the assignment, non-empty output fails closed.
+  bad_types=$(printf '%s\n' "$detail" | grep -v '^-' || true)
+  [ -z "$bad_types" ] || die "$kind archive must contain only regular file members"
+}
+require_regular() {
+  target=$1 label=$2
+  [ -f "$target" ] || die "extracted $label is not a regular file"
+  [ ! -L "$target" ] || die "extracted $label is a symlink"
 }
 
 ARCH=$(detect_arch)
@@ -90,7 +109,7 @@ TAG=$(find_latest_tag)
 V=${TAG#v}
 BASE="${MOTIRIS_DOWNLOAD_BASE:-https://github.com/$MOTIRIS_REPO/releases/download/$TAG}"
 TARBALL="motiris-${V}-linux-${ARCH}.tar.gz"
-TMP=$(mktemp -d)
+TMP=$(mktemp -d) || die "cannot create temporary directory"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/downloads" "$TMP/main" "$TMP/plugin"
 
@@ -108,9 +127,13 @@ else
 fi
 verify_archive_members "$TMP/downloads/$TARBALL" main
 tar xzf "$TMP/downloads/$TARBALL" -C "$TMP/main" || die "cannot unpack $TARBALL"
+[ "$(ls -A "$TMP/main")" = motiris ] || die "unexpected main extraction results"
+require_regular "$TMP/main/motiris" motiris
 [ -x "$TMP/main/motiris" ] || die "archive has no executable motiris"
-awk '{print $1 "  motiris"; exit}' "$TMP/downloads/motiris.sha256" > "$TMP/main/legacy.check"
 if [ ! -s "$TMP/downloads/main.check" ]; then
+  # Legacy assets name the binary; refuse to trust a hash meant for anything else.
+  checksum_line_for "$TMP/downloads/motiris.sha256" motiris > "$TMP/main/legacy.check" \
+    || die "checksum asset does not name the released binary"
   (cd "$TMP/main" && sha256sum -c legacy.check >/dev/null) || die "binary checksum mismatch"
 fi
 say "binary checksum OK"
@@ -240,6 +263,14 @@ if [ "$MOTIRIS_PLUGINS" = context-compaction ]; then
   (cd "$TMP/downloads" && sha256sum -c plugin.check >/dev/null) || die "plugin archive checksum mismatch"
   verify_archive_members "$TMP/downloads/$PLUGIN_TAR" plugin
   tar xzf "$TMP/downloads/$PLUGIN_TAR" -C "$TMP/plugin" || die "cannot unpack plugin"
+  [ "$(ls -A "$TMP/plugin")" = context_compaction ] || die "unexpected plugin extraction results"
+  [ ! -L "$TMP/plugin/context_compaction" ] || die "extracted plugin directory is a symlink"
+  expected_files=$(printf 'context_compaction.so\nSKILL.md\n' | LC_ALL=C sort)
+  actual_files=$(ls -A "$TMP/plugin/context_compaction" | LC_ALL=C sort)
+  [ "$actual_files" = "$expected_files" ] || die "unexpected plugin extraction results"
+  require_regular "$TMP/plugin/context_compaction/context_compaction.so" \
+                  "context_compaction.so"
+  require_regular "$TMP/plugin/context_compaction/SKILL.md" "SKILL.md"
   mkdir -p "$CFG_DIR/plugins/context_compaction" "$CFG_DIR/skills/motiris-context-compaction"
   install -m 0755 "$TMP/plugin/context_compaction/context_compaction.so" \
     "$CFG_DIR/plugins/context_compaction/context_compaction.so"

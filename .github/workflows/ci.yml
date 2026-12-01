@@ -11,7 +11,8 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     needs: [build, clang, test-core, test-tools, test-repl, test-skills,
-            test-schema, test-goal, vision, tts, plugins, tools, sanitizers, no-filesystem]
+            test-schema, test-goal, vision, tts, install, plugins, tools,
+            sanitizers, no-filesystem]
     steps:
       - run: echo "all gating jobs passed"
 
@@ -110,6 +111,17 @@ jobs:
           make clean
           make TTS_TOOLS=1 CC=clang \
             CFLAGS="-O2 -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE"
+
+  # Offline fake-release installer matrix: verified-before-extraction,
+  # exact regular-file members, hostile shapes and failure paths.
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: offline fake-release installer tests
+        run: |
+          make
+          python3 tests/install.py
 
   # plugin artifacts compile standalone (flat + per-tool dir layout)
   plugins:

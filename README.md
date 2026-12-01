@@ -15,6 +15,10 @@ sh install.sh --plugins=none                # no optional plugins
 Downloads the latest release asset, verifies the archive sha256 before
 extraction, installs the binary, and writes `~/.motiris/{env,config.json}`
 without overwriting existing configuration, credentials or templates.
+Checksum assets live outside the extraction directory, and only archives
+whose members are exactly the expected regular files pass: symlinks, FIFOs,
+devices, hard links, duplicate or smuggled members and path traversal fail
+closed before install or execution.
 Interactive installs offer the optional context-compaction plugin;
 non-interactive installs select it explicitly as above. Session, read/write,
 MCP and approval are built in and need no plugins. Build from source instead:
