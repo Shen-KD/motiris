@@ -121,6 +121,7 @@ jobs:
       - name: offline fake-release installer tests
         run: |
           make
+          make plugins
           python3 tests/install.py
 
   # plugin artifacts compile standalone (flat + per-tool dir layout)
