@@ -146,6 +146,18 @@ published by `.github/workflows/release.yml`.
 
 ### Fixed
 
+- `install.sh` now refuses forged and non-regular archive members before
+  extraction and installation. On top of the pre-extraction archive checksum,
+  tar member types are checked so single-member archives must be exact
+  regular files: symlinks (including `motiris -> /bin/true`), FIFOs, device
+  nodes, hard links, duplicate members, smuggled `motiris.sha256` payloads,
+  nested, absolute and traversing names all fail closed. Extracted results
+  are re-validated as regular files beside nothing unexpected, legacy
+  binary-hash assets must name `motiris` before their hash is used, and a
+  failing `mktemp`, download, checksum tool, corrupt archive or read-only
+  directory aborts before any install, `--version` execution or config write.
+  Offline fake-release regressions cover the full hostile-shape matrix in
+  `tests/install.py` and a new gating `install` CI job.
 - REPL generation now uses a 100ms active-worker poll fallback in addition to
   self-pipe wakeups. Lost event/completion notifications can no longer leave
   `worker_active` stuck after a truncated stream: queued output is drained,
