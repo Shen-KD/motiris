@@ -84,7 +84,62 @@ struct MotirisAgent {
   size_t replay_max_messages, replay_max_bytes;
   cJSON *run_start;       /* latest user turn; never evicted during its run */
   int history_error;
+  /* Cancel-safe retention journal (run-private, core thread only):
+   * complete turns evicted to make room for the active run are chained
+   * here instead of being freed.  When the run is cancelled motiris_run
+   * splices them back into the live history, restoring the exact
+   * run-entry state; every other exit commits the eviction.  Linking nodes
+   * with their own next/prev fields keeps deferral allocation-free, and the
+   * chain only ever holds nodes that were live at entry, so it stays
+   * bounded by the history caps. */
+  cJSON *run_evict_head, *run_evict_tail;
+  int run_evict_deferred;
 };
+
+/* Journal primitives: drop_oldest_turn always removes from the head of the
+ * live array, so stashed nodes keep the chronological order of eviction. */
+static void run_evict_stash(MotirisAgent *a, cJSON *message) {
+  if (a->run_evict_tail) {
+    message->prev = a->run_evict_tail;
+    a->run_evict_tail->next = message;
+    a->run_evict_head->prev = message;   /* vendored cJSON head->prev = tail */
+  } else {
+    message->prev = message;            /* single-node chain convention */
+    a->run_evict_head = message;
+  }
+  message->next = NULL;
+  a->run_evict_tail = message;
+}
+
+/* Commit: successful and failed runs keep their evictions (bounded policy). */
+static void run_evict_commit(MotirisAgent *a) {
+  a->run_evict_deferred = 0;
+  cJSON *m = a->run_evict_head;
+  a->run_evict_head = a->run_evict_tail = NULL;
+  while (m) {
+    cJSON *next = m->next;
+    m->prev = NULL;
+    m->next = NULL;   /* keep cJSON_Delete from freeing sibling stashes */
+    cJSON_Delete(m);
+    m = next;
+  }
+}
+
+/* Restore: splice stashed turns back at the head of the live history.  They
+ * are strictly older than every survivor, so the run-entry ordering is
+ * reproduced exactly. */
+static void run_evict_restore(MotirisAgent *a) {
+  a->run_evict_deferred = 0;
+  cJSON *first = a->run_evict_head, *tail = a->run_evict_tail;
+  if (!first) return;
+  a->run_evict_head = a->run_evict_tail = NULL;
+  cJSON *live = a->messages->child;
+  cJSON *last = live ? live->prev : tail;   /* root cJSON tail shortcut */
+  tail->next = live;
+  if (live) live->prev = tail;
+  first->prev = last;                       /* keep head->prev = tail */
+  a->messages->child = first;
+}
 
 static void agent_raw_diagnostic(MotirisAgent *a, const char *text) {
   if (a->on_diagnostic) a->on_diagnostic(text, a->diagnostic_ud);
@@ -264,6 +319,7 @@ MotirisAgent *motiris_new(void) {
 
 void motiris_free(MotirisAgent *a) {
   if (!a) return;
+  run_evict_commit(a);   /* never let a journaled chain outlive the agent */
   free(a->model);
   free(a->base_url);
   free(a->api_key);
@@ -734,8 +790,11 @@ static size_t drop_oldest_turn(MotirisAgent *a, cJSON *active,
     bytes += size;
     count++;
   }
-  while (a->messages->child != end)
-    cJSON_Delete(cJSON_DetachItemFromArray(a->messages, 0));
+  while (a->messages->child != end) {
+    cJSON *detached = cJSON_DetachItemFromArray(a->messages, 0);
+    if (a->run_evict_deferred) run_evict_stash(a, detached);
+    else cJSON_Delete(detached);
+  }
   if (a->verbose)
     agent_diagnostic(a, "[motiris] history retention: evicted %zu messages, %zu bytes\n",
                      count, bytes);
@@ -1098,7 +1157,10 @@ static int push_tool_message(MotirisAgent *a, const char *call_id,
 
 /* Keep the history that existed at run entry (including the active user
  * instruction), but discard every assistant/tool/synthetic message from an
- * interrupted run. This also leaves a valid prefix for the next instruction. */
+ * interrupted run. This also leaves a valid prefix for the next instruction.
+ * Turns evicted by the interrupted run are not freed by this rollback:
+ * they sit in the eviction journal and motiris_run splices them back, so
+ * the entry history is restored exactly. */
 static int cancel_run(MotirisAgent *a, cJSON *run_tail,
                       long tok_in, long tok_out) {
   cJSON *m = run_tail ? run_tail->next : a->messages->child;
@@ -1142,30 +1204,8 @@ static void report_attempt_failure(MotirisAgent *a, const char *provider,
   }
 }
 
-int motiris_run(MotirisAgent *a) {
-  if (a->history_error) return 1;
-  free(a->last_error);
-  a->last_error = NULL;
-  a->run_start = NULL;
-  size_t message_count = (size_t)cJSON_GetArraySize(a->messages);
-  if (a->compact_enabled && message_count > a->compact_threshold) {
-    if (!a->compactor) {
-      set_error(a, "%s",
-                "context compaction enabled but context-compaction plugin is unavailable");
-      return 1;
-    }
-    if (a->compactor(a, a->compact_keep, a->compact_max_chars,
-                     a->compact_ud) < 0) {
-      set_error(a, "%s", "context compaction failed; original context retained");
-      return 1;
-    }
-  }
-  for (cJSON *m = a->messages->child; m; m = m->next)
-    if (!strcmp(message_role(m), "user")) a->run_start = m;
-  if (history_retain(a, a->run_start)) return 1;
-  cJSON *run_tail = a->messages->child;
-  if (run_tail) while (run_tail->next) run_tail = run_tail->next;
-  long start_tok_in = a->tok_in, start_tok_out = a->tok_out;
+static int run_loop(MotirisAgent *a, cJSON *run_tail,
+                    long start_tok_in, long start_tok_out) {
   if (run_cancelled(a)) return cancel_run(a, run_tail, start_tok_in, start_tok_out);
   const char *env_key = getenv("MOTIRIS_API_KEY");
   const char *default_key = a->api_key ? a->api_key : (env_key ? env_key : NULL);
@@ -1518,4 +1558,39 @@ attempt_failed:
   if (run_cancelled(a)) return cancel_run(a, run_tail, start_tok_in, start_tok_out);
   set_error(a, "max steps reached", NULL);
   return 1;
+}
+
+/* Public run entry: compaction and entry retention are committed bounded
+ * policy.  From the run-tail capture on, evictions driven by this run are
+ * deferred into the zero-alloc eviction journal so an interrupted run can
+ * restore the entry history exactly; completed or failed runs commit them. */
+int motiris_run(MotirisAgent *a) {
+  if (a->history_error) return 1;
+  free(a->last_error);
+  a->last_error = NULL;
+  a->run_start = NULL;
+  size_t message_count = (size_t)cJSON_GetArraySize(a->messages);
+  if (a->compact_enabled && message_count > a->compact_threshold) {
+    if (!a->compactor) {
+      set_error(a, "%s",
+                "context compaction enabled but context-compaction plugin is unavailable");
+      return 1;
+    }
+    if (a->compactor(a, a->compact_keep, a->compact_max_chars,
+                     a->compact_ud) < 0) {
+      set_error(a, "%s", "context compaction failed; original context retained");
+      return 1;
+    }
+  }
+  for (cJSON *m = a->messages->child; m; m = m->next)
+    if (!strcmp(message_role(m), "user")) a->run_start = m;
+  if (history_retain(a, a->run_start)) return 1;
+  cJSON *run_tail = a->messages->child;
+  if (run_tail) while (run_tail->next) run_tail = run_tail->next;
+  long start_tok_in = a->tok_in, start_tok_out = a->tok_out;
+  a->run_evict_deferred = 1;
+  int rc = run_loop(a, run_tail, start_tok_in, start_tok_out);
+  if (rc == MOTIRIS_RUN_CANCELLED) run_evict_restore(a);
+  else run_evict_commit(a);
+  return rc;
 }

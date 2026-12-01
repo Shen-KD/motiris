@@ -74,6 +74,30 @@ static int tool_message_contains(MotirisAgent *a, const char *needle) {
   } \
 } while (0)
 
+/* Reduce a completed echo turn [user, assistant(tool_calls), tool,
+ * assistant(final)] to the call-free complete turn [user, assistant(final)],
+ * so the echo transport keeps issuing tool rounds for later turns.  Only
+ * the public live-history getter is touched, like
+ * clear_messages_keep_approval. */
+static int trim_tool_pair(MotirisAgent *a) {
+  cJSON *arr = motiris_messages(a);
+  cJSON *first = arr ? arr->child : NULL;
+  if (!first) return -1;
+  cJSON *last = first->prev;             /* vendored cJSON tail shortcut */
+  cJSON *tool = last ? last->prev : NULL;
+  cJSON *calls = tool ? tool->prev : NULL;
+  if (!last || !tool || !calls || calls == first || last == calls) return -1;
+  const char *lr = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(last, "role"));
+  const char *tr = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(tool, "role"));
+  const char *cr = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(calls, "role"));
+  if (!lr || strcmp(lr, "assistant") || !tr || strcmp(tr, "tool") ||
+      !cr || strcmp(cr, "assistant"))
+    return -1;   /* unexpected tail shape: refuse to guess */
+  cJSON_Delete(cJSON_DetachItemViaPointer(arr, tool));
+  cJSON_Delete(cJSON_DetachItemViaPointer(arr, calls));
+  return 0;
+}
+
 static int runtime_control_tests(void) {
   MotirisAgent *a = motiris_new();
   if (!a) return 1;
@@ -623,6 +647,280 @@ int main(void) {
     return 1;
   }
   motiris_free(d);
+
+  /* Cancel safety of run-time retention (issue #43): complete turns evicted
+   * to make room for the active run are journaled, so cancellation restores
+   * the byte-exact entry history, while completed/failed runs commit.  Probe
+   * turns use the call-free [user, assistant(final)] shape so echo keeps
+   * issuing tool rounds. */
+  {
+    /* Item-cap probe: entry [u_old, a_old, u_now] == cap 3; the tool round
+     * appends evict u_old's turn, cancellation must splice it back, and the
+     * too-small post-cancel retry must fail closed with the eviction
+     * committed (the active turn needs four slots). */
+    MotirisAgent *e = motiris_new();
+    if (!e) { motiris_free(a); return 1; }
+    MotirisTool probe = { .name = "shell", .call = shell_result };
+    motiris_register_tool(e, &probe);
+    motiris_set_transport(e, "echo");
+    motiris_add_user(e, "older turn");
+    if (motiris_run(e) || trim_tool_pair(e) ||
+        cJSON_GetArraySize(motiris_messages(e)) != 2) {
+      fprintf(stderr, "core-nofs: journal item-cap setup failed: %s\n",
+              motiris_last_error(e));
+      motiris_free(e); motiris_free(a); return 1;
+    }
+    if (motiris_set_history_limits(e, 3, 1024 * 1024)) {
+      fprintf(stderr, "core-nofs: journal item-cap bounds failed\n");
+      motiris_free(e); motiris_free(a); return 1;
+    }
+    motiris_add_user(e, "interrupted turn");
+    char *entry_json = cJSON_PrintUnformatted(motiris_messages(e));
+    if (!entry_json) {
+      fprintf(stderr, "core-nofs: journal item-cap snapshot failed\n");
+      motiris_free(e); motiris_free(a); return 1;
+    }
+    int calls_before = tool_calls;
+    cancel_flag = 0;
+    motiris_add_tool_hook(e, cancel_after_tool, NULL);
+    motiris_set_cancel_cb(e, cancel_requested, NULL);
+    if (motiris_run(e) != MOTIRIS_RUN_CANCELLED) {
+      fprintf(stderr, "core-nofs: journal item-cap run was not cancelled: %s\n",
+              motiris_last_error(e));
+      free(entry_json);
+      motiris_free(e); motiris_free(a); return 1;
+    }
+    char *after_json = cJSON_PrintUnformatted(motiris_messages(e));
+    int restored = after_json && !strcmp(after_json, entry_json);
+    free(after_json);
+    free(entry_json);
+    if (!restored) {
+      fprintf(stderr, "core-nofs: cancelled run lost evicted entry turns\n");
+      motiris_free(e); motiris_free(a); return 1;
+    }
+    if (tool_calls != calls_before + 1) {
+      fprintf(stderr, "core-nofs: journal item-cap probe skipped its tool\n");
+      motiris_free(e); motiris_free(a); return 1;
+    }
+    /* Retry of the too-small turn fails closed; the eviction stays
+     * committed and the live context keeps the partial run prefix. */
+    cancel_flag = 0;
+    motiris_set_cancel_cb(e, NULL, NULL);
+    if (motiris_run(e) != MOTIRIS_RUN_ERROR ||
+        cJSON_GetArraySize(motiris_messages(e)) != 3) {
+      fprintf(stderr, "core-nofs: post-cancel retry did not fail closed: %s\n",
+              motiris_last_error(e));
+      motiris_free(e); motiris_free(a); return 1;
+    }
+    cJSON *retry_first = motiris_messages(e)->child;
+    const char *retry_content = cJSON_GetStringValue(
+        cJSON_GetObjectItemCaseSensitive(retry_first, "content"));
+    if (!retry_content || strcmp(retry_content, "interrupted turn")) {
+      fprintf(stderr, "core-nofs: failed retry committed the wrong turn\n");
+      motiris_free(e); motiris_free(a); return 1;
+    }
+    motiris_free(e);
+
+    /* Byte-cap probe: retention evicts on the byte budget during the tool
+     * round; cancellation restores byte-exact, and a successful retry
+     * commits so the checkpoint export/replay path works afterwards. */
+    MotirisAgent *f = motiris_new();
+    if (!f) { motiris_free(a); return 1; }
+    MotirisTool probe2 = { .name = "shell", .call = shell_result };
+    motiris_register_tool(f, &probe2);
+    motiris_set_transport(f, "echo");
+    motiris_add_user(f,
+                     "older byte turn with tail padding to dominate all "
+                     "per-message budgets of the interrupted turn that "
+                     "follows: padding padding padding padding padding "
+                     "padding padding padding padding padding padding "
+                     "padding padding padding padding padding padding "
+                     "padding padding padding padding padding padding "
+                     "padding padding padding padding padding padding "
+                     "padding padding padding; the eviction journal must "
+                     "restore this whole turn");
+    if (motiris_run(f) || trim_tool_pair(f) ||
+        cJSON_GetArraySize(motiris_messages(f)) != 2) {
+      fprintf(stderr, "core-nofs: journal byte-cap setup failed: %s\n",
+              motiris_last_error(f));
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    size_t old_bytes = 0;
+    for (cJSON *m = motiris_messages(f)->child; m; m = m->next) {
+      char *record = cJSON_PrintUnformatted(m);
+      if (!record) {
+        fprintf(stderr, "core-nofs: journal byte-cap measure failed\n");
+        motiris_free(f); motiris_free(a); return 1;
+      }
+      old_bytes += strlen(record);
+      free(record);
+    }
+    motiris_add_user(f, "byte interrupted turn");
+    cJSON *f_last = motiris_messages(f)->child->prev;
+    char *user_record = cJSON_PrintUnformatted(f_last);
+    if (!user_record) {
+      fprintf(stderr, "core-nofs: journal byte-cap user measure failed\n");
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    size_t user_bytes = strlen(user_record);
+    free(user_record);
+    if (motiris_set_history_limits(f, 256, old_bytes + user_bytes)) {
+      fprintf(stderr, "core-nofs: journal byte-cap bounds failed\n");
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    char *byte_entry = cJSON_PrintUnformatted(motiris_messages(f));
+    if (!byte_entry) {
+      fprintf(stderr, "core-nofs: journal byte-cap snapshot failed\n");
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    cancel_flag = 0;
+    motiris_add_tool_hook(f, cancel_after_tool, NULL);
+    motiris_set_cancel_cb(f, cancel_requested, NULL);
+    if (motiris_run(f) != MOTIRIS_RUN_CANCELLED) {
+      fprintf(stderr, "core-nofs: journal byte-cap run was not cancelled: %s\n",
+              motiris_last_error(f));
+      free(byte_entry);
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    char *byte_after = cJSON_PrintUnformatted(motiris_messages(f));
+    restored = byte_after && !strcmp(byte_after, byte_entry);
+    free(byte_after);
+    free(byte_entry);
+    if (!restored) {
+      fprintf(stderr, "core-nofs: byte-cap cancel lost evicted entry turns\n");
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    cancel_flag = 0;
+    motiris_set_cancel_cb(f, NULL, NULL);
+    if (motiris_run(f) || cJSON_GetArraySize(motiris_messages(f)) != 4) {
+      fprintf(stderr, "core-nofs: byte-cap retry/commit failed: %s\n",
+              motiris_last_error(f));
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    const char *committed_first = cJSON_GetStringValue(
+        cJSON_GetObjectItemCaseSensitive(motiris_messages(f)->child, "content"));
+    int committed = committed_first &&
+                    !strcmp(committed_first, "byte interrupted turn");
+    if (!committed) {
+      fprintf(stderr, "core-nofs: byte-cap retry kept the wrong turn\n");
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    char *retry_snap = NULL;
+    size_t retry_len = 0;
+    const char *retry_err = NULL;
+    if (motiris_session_export(f, "journal-retry", &retry_snap, &retry_len,
+                               &retry_err) || !retry_snap || retry_len == 0) {
+      fprintf(stderr, "core-nofs: post-cancel export failed: %s\n",
+              retry_err ? retry_err : "?");
+      free(retry_snap);
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    MotirisAgent *f2 = motiris_new();
+    if (!f2) {
+      free(retry_snap);
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    size_t reloaded = 0;
+    if (motiris_session_import(f2, retry_snap, retry_len, "journal-retry",
+                               &reloaded, &retry_err) || reloaded != 4) {
+      fprintf(stderr, "core-nofs: post-cancel replay import failed: %s\n",
+              retry_err ? retry_err : "?");
+      free(retry_snap);
+      motiris_free(f2);
+      motiris_free(f); motiris_free(a); return 1;
+    }
+    free(retry_snap);
+    motiris_free(f2);
+    motiris_free(f);
+
+    /* Multi-older-turns probe: T1+T2+u_now fits the item cap, the tool round
+     * evicts only T1, cancellation restores both turns, and the successful
+     * retry commits T1 while T2 survives until the final answer needs room. */
+    MotirisAgent *g = motiris_new();
+    if (!g) { motiris_free(a); return 1; }
+    MotirisTool probe3 = { .name = "shell", .call = shell_result };
+    motiris_register_tool(g, &probe3);
+    motiris_set_transport(g, "echo");
+    motiris_add_user(g, "first older turn");
+    if (motiris_run(g) || trim_tool_pair(g)) {
+      fprintf(stderr, "core-nofs: journal multi setup one failed: %s\n",
+              motiris_last_error(g));
+      motiris_free(g); motiris_free(a); return 1;
+    }
+    motiris_add_user(g, "second older turn");
+    if (motiris_run(g) || trim_tool_pair(g) ||
+        cJSON_GetArraySize(motiris_messages(g)) != 4) {
+      fprintf(stderr, "core-nofs: journal multi setup two failed: %s\n",
+              motiris_last_error(g));
+      motiris_free(g); motiris_free(a); return 1;
+    }
+    if (motiris_set_history_limits(g, 5, 1024 * 1024)) {
+      fprintf(stderr, "core-nofs: journal multi bounds failed\n");
+      motiris_free(g); motiris_free(a); return 1;
+    }
+    motiris_add_user(g, "multi interrupted turn");
+    char *multi_entry = cJSON_PrintUnformatted(motiris_messages(g));
+    if (!multi_entry) {
+      fprintf(stderr, "core-nofs: journal multi snapshot failed\n");
+      motiris_free(g); motiris_free(a); return 1;
+    }
+    cancel_flag = 0;
+    motiris_add_tool_hook(g, cancel_after_tool, NULL);
+    motiris_set_cancel_cb(g, cancel_requested, NULL);
+    if (motiris_run(g) != MOTIRIS_RUN_CANCELLED) {
+      fprintf(stderr, "core-nofs: journal multi run was not cancelled: %s\n",
+              motiris_last_error(g));
+      free(multi_entry);
+      motiris_free(g); motiris_free(a); return 1;
+    }
+    char *multi_after = cJSON_PrintUnformatted(motiris_messages(g));
+    restored = multi_after && !strcmp(multi_after, multi_entry);
+    free(multi_after);
+    free(multi_entry);
+    if (!restored) {
+      fprintf(stderr, "core-nofs: multi cancel lost evicted entry turns\n");
+      motiris_free(g); motiris_free(a); return 1;
+    }
+    cancel_flag = 0;
+    motiris_set_cancel_cb(g, NULL, NULL);
+    if (motiris_run(g) || cJSON_GetArraySize(motiris_messages(g)) != 4) {
+      fprintf(stderr, "core-nofs: journal multi retry failed: %s\n",
+              motiris_last_error(g));
+      motiris_free(g); motiris_free(a); return 1;
+    }
+    const char *multi_first = cJSON_GetStringValue(
+        cJSON_GetObjectItemCaseSensitive(motiris_messages(g)->child, "content"));
+    if (!multi_first || strcmp(multi_first, "multi interrupted turn")) {
+      fprintf(stderr, "core-nofs: journal multi retry kept the wrong turn\n");
+      motiris_free(g); motiris_free(a); return 1;
+    }
+    MotirisAgent *g2 = motiris_new();
+    if (!g2) { motiris_free(g); motiris_free(a); return 1; }
+    char *multi_snap = NULL;
+    size_t multi_len = 0;
+    const char *multi_err = NULL;
+    if (motiris_session_export(g, "journal-multi", &multi_snap, &multi_len,
+                               &multi_err) || !multi_snap) {
+      fprintf(stderr, "core-nofs: journal multi export failed: %s\n",
+              multi_err ? multi_err : "?");
+      free(multi_snap);
+      motiris_free(g2);
+      motiris_free(g); motiris_free(a); return 1;
+    }
+    size_t multi_loaded = 0;
+    if (motiris_session_import(g2, multi_snap, multi_len, "journal-multi",
+                               &multi_loaded, &multi_err) || multi_loaded != 4) {
+      fprintf(stderr, "core-nofs: journal multi import failed: %s\n",
+              multi_err ? multi_err : "?");
+      free(multi_snap);
+      motiris_free(g2);
+      motiris_free(g); motiris_free(a); return 1;
+    }
+    free(multi_snap);
+    motiris_free(g2);
+    motiris_free(g);
+  }
+
   motiris_free(a);
   if (runtime_control_tests() || approval_core_tests() ||
       setter_alias_tests())
