@@ -445,7 +445,11 @@ int motiris_init_config(void) {
     "API keys stay hidden and are saved\n"
     "only in the mode-0600 env file, referenced by api_key_env.\n"
     "Compaction keys: context_compaction, compaction_threshold, compaction_keep,\n"
-    "compaction_max_chars. Enable compaction only when its optional plugin exists.\n"
+    "compaction_max_chars. Compaction edits are checked like the runtime:\n"
+    "compaction_threshold 4..256, compaction_keep 1..128 and always smaller\n"
+    "than compaction_threshold, compaction_max_chars 256..65536; invalid\n"
+    "values and combinations are rejected and leave the file unchanged.\n"
+    "Enable compaction only when its optional plugin exists.\n"
     "Skill discovery scans user < workspace < explicit directories. Only title,\n"
     "description and path enter the system index; use read_file on an indexed path\n"
     "to load the full body on demand. Do not print credentials. Keep existing\n"
@@ -657,6 +661,19 @@ static int env_line_matches(const char *line, size_t length, const char *key) {
          !memcmp(line + start, key, key_length);
 }
 
+/* Existing integer exactly as motiris_apply_config would read it: in-range
+ * whole numbers win, anything else silently falls back to the same
+ * apply-time default. Used to keep config edits consistent with the loader. */
+static int json_int_or(const cJSON *o, const char *key, int dflt,
+                       int minimum, int maximum) {
+  const cJSON *v = o ? cJSON_GetObjectItemCaseSensitive(o, key) : NULL;
+  if (!cJSON_IsNumber(v)) return dflt;
+  double number = cJSON_GetNumberValue(v);
+  if (number < minimum || number > maximum || (double)(int)number != number)
+    return dflt;
+  return (int)number;
+}
+
 int motiris_set_env(const char *key, const char *value) {
   if (!env_key_safe(key)) return env_edit_error("unsafe key");
   if (!env_value_safe(key, value)) return env_edit_error("unsafe value");
@@ -819,29 +836,26 @@ int motiris_set_config(const char *key, const char *value) {
       return 1;
     }
   } else if (spec->type == CONFIG_INT) {
+    int minimum = 0, maximum = INT_MAX;
+    if (!strcmp(key, "max_retries")) maximum = 8;
+    else if (!strcmp(key, "retry_base_seconds")) maximum = 60;
+    else if (!strcmp(key, "compaction_threshold")) { minimum = 4; maximum = 256; }
+    else if (!strcmp(key, "compaction_keep")) { minimum = 1; maximum = 128; }
+    else if (!strcmp(key, "compaction_max_chars")) { minimum = 256; maximum = 65536; }
     if (*value < '0' || *value > '9') {
-      fprintf(stderr, "motiris: %s must be an integer in 0..%d\n", key, INT_MAX);
+      fprintf(stderr, "motiris: %s must be an integer in %d..%d\n",
+              key, minimum, maximum);
       return 1;
     }
     char *end = NULL;
     errno = 0;
     int_value = strtol(value, &end, 10);
-    if (errno == ERANGE || !end || *end || int_value < 0 || int_value > INT_MAX) {
-      fprintf(stderr, "motiris: %s must be an integer in 0..%d\n", key, INT_MAX);
+    if (errno == ERANGE || !end || *end ||
+        int_value < minimum || int_value > maximum) {
+      fprintf(stderr, "motiris: %s must be an integer in %d..%d\n",
+              key, minimum, maximum);
       return 1;
     }
-    if ((!strcmp(key, "max_retries") && int_value > 8) ||
-        (!strcmp(key, "retry_base_seconds") && int_value > 60)) {
-      fprintf(stderr, "motiris: %s must be an integer in 0..%d\n",
-              key, !strcmp(key, "max_retries") ? 8 : 60);
-      return 1;
-    }
-  } else if ((!strcmp(key, "compaction_threshold") && (int_value < 4 || int_value > 256)) ||
-             (!strcmp(key, "compaction_keep") && (int_value < 1 || int_value > 128)) ||
-             (!strcmp(key, "compaction_max_chars") &&
-              (int_value < 256 || int_value > 65536))) {
-    fprintf(stderr, "motiris: invalid %s limit\n", key);
-    return 1;
   } else if (!strcmp(key, "transport") && strcmp(value, "auto") &&
              strcmp(value, "libcurl") && strcmp(value, "curl") &&
              strcmp(value, "echo")) {
@@ -915,6 +929,22 @@ int motiris_set_config(const char *key, const char *value) {
   }
 
   if (!root) root = cJSON_CreateObject();
+  /* Compaction limit edits must stay within the combination the loader
+   * enforces (issue #74): keep < threshold, evaluated with the same
+   * apply-time defaults for absent keys, before the original is touched.
+   * A successful write can then never produce limits apply refuses. */
+  if (!strcmp(key, "compaction_threshold") || !strcmp(key, "compaction_keep") ||
+      !strcmp(key, "compaction_max_chars")) {
+    int threshold = json_int_or(root, "compaction_threshold", 32, 4, 256);
+    int keep = json_int_or(root, "compaction_keep", 8, 1, 128);
+    if (!strcmp(key, "compaction_threshold")) threshold = (int)int_value;
+    if (!strcmp(key, "compaction_keep")) keep = (int)int_value;
+    if (keep >= threshold) {
+      fprintf(stderr, "motiris: compaction_keep must be smaller than "
+              "compaction_threshold; original preserved\n");
+      goto fail;
+    }
+  }
   if (spec->type == CONFIG_BOOL) node = cJSON_CreateBool(bool_value);
   else if (spec->type == CONFIG_INT) node = cJSON_CreateNumber((double)int_value);
   else node = cJSON_CreateString(value);

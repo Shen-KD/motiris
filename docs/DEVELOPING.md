@@ -1179,7 +1179,11 @@ may still use its own atomic replacement.
   preservation, mode 0600, HOME fallback, concurrent readers during atomic
   rename, invalid/malformed/non-object/oversized input preservation, FIFO
   rejection without blocking, and cleanup after an actual `RLIMIT_FSIZE`
-  temporary-write failure. No provider or plaintext `api_key` is involved.
+  temporary-write failure. Compaction limit edits additionally prove the
+  loader parity contract (#74): per-key ranges and the keep-below-threshold
+  combination, evaluated with apply-time defaults, are rejected with the
+  original file unchanged, and accepted files apply silently.
+  No provider or plaintext `api_key` is involved.
 - Smoke #9: gateway health/auth plus partial, byte-segmented, malformed
   and oversized requests. Headers are capped at 16 KiB and bodies at
   1 MiB; the receive allocation is capped at their sum plus one NUL byte.

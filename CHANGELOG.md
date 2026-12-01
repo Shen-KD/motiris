@@ -146,6 +146,13 @@ published by `.github/workflows/release.yml`.
 
 ### Fixed
 
+- `motiris set config` compaction limit edits now enforce the same contract
+  the loader applies (#74): compaction_threshold 4..256, compaction_keep
+  1..128, compaction_max_chars 256..65536, plus the keep-below-threshold
+  combination evaluated with apply-time defaults before the file is touched.
+  The previously unreachable key-specific checks live in the integer branch,
+  so successful writes can no longer produce limits `motiris_apply_config`
+  would silently refuse; rejections keep the original config unchanged.
 - Core string setters are now transactional (#81): passing a getter's result
   back to its setter (self-assignment) or any pointer into it used to
   read-modify-free and caused heap-use-after-free; fixed-capacity options

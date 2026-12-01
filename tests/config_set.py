@@ -116,6 +116,58 @@ def main():
             assert proc.returncode == 0, (key, proc.stdout, proc.stderr)
             assert json.loads(path.read_text())[key] == value
 
+        # Compaction limit edits enforce the exact loader contract (issue #74):
+        # per-key ranges plus the keep < threshold combination evaluated with
+        # the same apply-time defaults for absent keys.
+        for key, value in [("compaction_threshold", "256"),
+                           ("compaction_keep", "7"),
+                           ("compaction_max_chars", "65536"),
+                           ("compaction_threshold", "8")]:
+            proc = set_config(env, key, value)
+            assert proc.returncode == 0, (key, value, proc.stdout, proc.stderr)
+        data = json.loads(path.read_text())
+        assert data["compaction_threshold"] == 8 and data["compaction_keep"] == 7
+        assert data["compaction_max_chars"] == 65536
+        before = path.read_bytes()
+        assert_unchanged(path, before, env, "compaction_threshold", "7")
+        assert_unchanged(path, before, env, "compaction_threshold", "4")
+        assert_unchanged(path, before, env, "compaction_threshold", "257")
+        assert_unchanged(path, before, env, "compaction_threshold", "1.5")
+        assert_unchanged(path, before, env, "compaction_keep", "8")
+        assert_unchanged(path, before, env, "compaction_keep", "0")
+        assert_unchanged(path, before, env, "compaction_keep", "129")
+        assert_unchanged(path, before, env, "compaction_max_chars", "255")
+        assert_unchanged(path, before, env, "compaction_max_chars", "65537")
+
+        # A fresh config uses apply-time defaults (threshold 32, keep 8) for
+        # the combination check, so threshold <= 8 is rejected just like the
+        # loader would refuse the resulting limits.
+        fresh_home, fresh_config = root / "fresh-home", root / "fresh-config"
+        fresh_env = environment(fresh_home, fresh_config)
+        fresh_path = fresh_config / "config.json"
+        proc = set_config(fresh_env, "compaction_threshold", "4")
+        assert proc.returncode != 0, (proc.stdout, proc.stderr)
+        assert "compaction" in proc.stderr, proc.stderr
+        assert not fresh_path.exists()
+        for key, value in [("compaction_threshold", "32"),
+                           ("compaction_keep", "8"),
+                           ("compaction_max_chars", "8192")]:
+            proc = set_config(fresh_env, key, value)
+            assert proc.returncode == 0, (key, value, proc.stdout, proc.stderr)
+        proc = set_config(fresh_env, "compaction_keep", "32")
+        assert proc.returncode != 0, (proc.stdout, proc.stderr)
+        assert json.loads(fresh_path.read_text()) == {
+            "compaction_threshold": 32, "compaction_keep": 8,
+            "compaction_max_chars": 8192}
+
+        # The edited file is accepted whole: the loader applies the stored
+        # limits silently without falling back or warning.
+        run = subprocess.run([str(BIN), "-p", "hi", "--transport", "echo",
+                              "--no-plugin"], env=fresh_env, text=True,
+                             capture_output=True, timeout=10)
+        assert run.returncode == 0, (run.stdout, run.stderr)
+        assert "compaction" not in run.stderr, run.stderr
+
         for key, value in [("max_steps", "-1"), ("max_steps", "12x"),
                            ("max_steps", "2147483648"), ("approval", "auto"),
                            ("reasoning_effort", "deep"), ("show_thinking", "yes"),
