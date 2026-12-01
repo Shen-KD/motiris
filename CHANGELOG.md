@@ -146,6 +146,21 @@ published by `.github/workflows/release.yml`.
 
 ### Fixed
 
+- Core string setters are now transactional (#81): passing a getter's result
+  back to its setter (self-assignment) or any pointer into it used to
+  read-modify-free and caused heap-use-after-free; fixed-capacity options
+  (`motiris_set_transport`, `motiris_set_think_mode`,
+  `motiris_set_reasoning_effort`) staged overlapping `snprintf` input/output,
+  also undefined behavior. All setters now stage the copy before releasing the
+  old value, `set_error()` never writes through a NULL diagnostic buffer
+  anymore (keeping the previous error when memory is exhausted), and
+  `motiris_new()` releases partial state and returns NULL instead of
+  dereferencing after a failed first allocation. `motiris_add_provider()` no
+  longer grows the fallback chain with half-copied providers on OOM. New
+  regression coverage: strict C11 setter-alias suite in `tests/core_nofs.c`,
+  exact-assertion API unit under ASAN/UBSAN/LSan in CI, plus an LD_PRELOAD
+  one-allocation fault sweep across the whole constructor/setter/error
+  lifecycle (`make test-setters-oom`).
 - `install.sh` now refuses forged and non-regular archive members before
   extraction and installation. On top of the pre-extraction archive checksum,
   tar member types are checked so single-member archives must be exact

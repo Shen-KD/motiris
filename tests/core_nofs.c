@@ -205,6 +205,80 @@ static int approval_core_tests(void) {
 }
 #undef APPROVAL_CHECK
 
+/* Getter->setter self-assignment and interior aliasing (#81): every copy
+ * must be staged before the old value is released, so passing a getter's
+ * own result - or a pointer into it - back to its setter must stay safe
+ * and leave the exact expected value behind. Strict C11, no POSIX. */
+static int setter_alias_tests(void) {
+  MotirisAgent *a = motiris_new();
+  if (!a) return 1;
+  int bad = 0;
+
+  motiris_set_model(a, "alias-model-02");
+  motiris_set_model(a, motiris_model(a));
+  if (strcmp(motiris_model(a), "alias-model-02")) bad = 1;
+  motiris_set_model(a, motiris_model(a) + 6); /* interior alias "model-02" */
+  if (strcmp(motiris_model(a), "model-02")) bad = 1;
+  motiris_set_model(a, NULL);
+  if (motiris_model(a) != NULL) bad = 1;
+  motiris_set_model(a, "");
+  if (strcmp(motiris_model(a), "")) bad = 1;
+
+  motiris_set_base_url(a, "http://alias.test/v1");
+  motiris_set_base_url(a, motiris_base_url(a));
+  if (strcmp(motiris_base_url(a), "http://alias.test/v1")) bad = 1;
+  motiris_set_base_url(a, motiris_base_url(a) + 7); /* "alias.test/v1" */
+  if (strcmp(motiris_base_url(a), "alias.test/v1")) bad = 1;
+
+  motiris_set_plugin_dir(a, "pdir/alias");
+  motiris_set_plugin_dir(a, motiris_plugin_dir(a));
+  if (strcmp(motiris_plugin_dir(a), "pdir/alias")) bad = 1;
+  motiris_set_plugin_dir(a, motiris_plugin_dir(a) + 5); /* "alias" */
+  if (strcmp(motiris_plugin_dir(a), "alias")) bad = 1;
+  motiris_set_plugin_dir(a, NULL);
+  if (motiris_plugin_dir(a) != NULL) bad = 1;
+
+  /* no public getter in non-vision builds: exercise replace/clear anyway */
+  motiris_set_api_key(a, "alias-key");
+  motiris_set_api_key(a, "alias-key");
+  motiris_set_api_key(a, NULL);
+  motiris_set_system(a, "alias system");
+  motiris_set_system(a, NULL);
+  motiris_append_system(a, "appended guidance");
+
+  motiris_set_transport(a, "echo");
+  motiris_set_transport(a, motiris_transport_name(a));
+  if (strcmp(motiris_transport_name(a), "echo")) bad = 1;
+  motiris_set_transport(a, motiris_transport_name(a) + 1); /* "cho" */
+  if (strcmp(motiris_transport_name(a), "cho")) bad = 1;
+
+  if (motiris_set_think_mode(a, motiris_think_mode(a)) != 0 ||
+      strcmp(motiris_think_mode(a), "provider")) bad = 1;
+  if (motiris_set_think_mode(a, motiris_think_mode(a) + 1) != -1 ||
+      strcmp(motiris_think_mode(a), "provider")) bad = 1;
+
+  if (motiris_set_reasoning_effort(a, "medium") != 0) bad = 1;
+  if (motiris_set_reasoning_effort(a, motiris_reasoning_effort(a)) != 0 ||
+      strcmp(motiris_reasoning_effort(a), "medium")) bad = 1;
+  if (motiris_set_reasoning_effort(a, motiris_reasoning_effort(a) + 2) != -1 ||
+      strcmp(motiris_reasoning_effort(a), "medium")) bad = 1;
+
+  /* diagnostics replace exactly and survive repeated triggers */
+  if (motiris_set_max_tokens(a, -1) != -1 ||
+      strcmp(motiris_last_error(a), "max tokens must be nonnegative")) bad = 1;
+
+  MotirisProvider p = {.name = "np", .model = "nm",
+                       .base_url = "http://n.test"};
+  motiris_add_provider(a, &p);
+  motiris_add_provider(a, &p);
+  if (motiris_provider_count(a) != 2) bad = 1;
+
+  motiris_free(a);
+  if (bad)
+    fprintf(stderr, "core-nofs: setter self-assignment/alias contract broken\n");
+  return bad;
+}
+
 int main(void) {
   MotirisAgent *a = motiris_new();
   if (!a) return 1;
@@ -380,8 +454,11 @@ int main(void) {
   }
   motiris_free(d);
   motiris_free(a);
-  if (runtime_control_tests() || approval_core_tests()) return 1;
-  puts("core-nofs: strict C11 echo, approval, cancellation, retention and snapshots passed");
+  if (runtime_control_tests() || approval_core_tests() ||
+      setter_alias_tests())
+    return 1;
+  puts("core-nofs: strict C11 echo, approval, cancellation, retention, "
+       "snapshots and setter aliasing passed");
   return 0;
 
 fail:

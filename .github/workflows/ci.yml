@@ -159,6 +159,9 @@ jobs:
       - name: strict C11 core + optional file-backend cut
         run: make test-nofs
 
+      - name: core string API self-assignment + allocation fault sweep
+        run: make test-setters-oom
+
       - name: full CLI without host checkpoint persistence
         run: make test-persistence
 
@@ -196,7 +199,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          make test-filetools test-memory \
+          make test-filetools test-memory test-core-api \
             CFLAGS="-O1 -g -std=c11 -Wall -Wextra -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer" \
             LDFLAGS="-fsanitize=address,undefined -Wl,-l:libcurl.so.4"
           sh tests/smoke.sh repl

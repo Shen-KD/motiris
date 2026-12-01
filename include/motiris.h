@@ -23,6 +23,14 @@ typedef struct MotirisTool {
 
 MotirisAgent *motiris_new(void);
 void motiris_free(MotirisAgent *a);
+/* String option contract: setters copy their input and are safe to call
+ * with the matching getter's return value (self-assignment) or any
+ * pointer into it. Getter strings are Agent-owned and stay valid only
+ * until the next matching setter call or motiris_free(). If a copy cannot
+ * be allocated the previous value is kept and motiris_last_error()
+ * reports the failure. NULL clears model/base_url/api_key/plugin_dir and
+ * system; fixed-capacity options (transport, think mode, reasoning
+ * effort) truncate longer input instead of growing. */
 void motiris_set_model(MotirisAgent *a, const char *m);
 const char *motiris_model(MotirisAgent *a);         /* current model id */
 int  motiris_tool_count(MotirisAgent *a);           /* registered tools */
@@ -52,9 +60,13 @@ typedef struct MotirisProvider {
   const char *base_url;
   const char *api_key;   /* NULL is keyless; never inherits the Agent key */
 } MotirisProvider;
-void motiris_add_provider(MotirisAgent *a, const MotirisProvider *p); /* copied */
+void motiris_add_provider(MotirisAgent *a, const MotirisProvider *p); /* deep-copied */
 int  motiris_provider_count(MotirisAgent *a);
-void motiris_register_tool(MotirisAgent *a, const MotirisTool *t); /* copied */
+/* The MotirisTool struct is shallow-copied into a bounded per-Agent
+ * registry; name/description/parameters are borrowed pointers that must
+ * stay alive and unaltered until motiris_unregister_tool() or the Agent
+ * is freed - freeing caller-owned strings early is undefined behavior. */
+void motiris_register_tool(MotirisAgent *a, const MotirisTool *t);
 void motiris_unregister_tool(MotirisAgent *a, const char *name); /* runtime unplug */
 
 /* Optional synchronous approval for every registered tool on this Agent.

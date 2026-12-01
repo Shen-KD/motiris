@@ -153,9 +153,25 @@ static char *sdup(const char *s) {
   return copy;
 }
 
+static void set_error(MotirisAgent *a, const char *msg, const char *arg);
+
+/* Transactionally replace *dst with a copy of src: the copy is prepared
+ * before the previous value is released, so src may alias *dst (a getter's
+ * own return value) or point into it. On allocation failure the previous
+ * value is kept unchanged and a bounded OOM diagnostic is recorded; NULL
+ * src clears the field. */
+static void set_str(MotirisAgent *a, char **dst, const char *src) {
+  char *copy = sdup(src);
+  if (!copy && src) {
+    set_error(a, "%s", "out of memory while updating an agent option");
+    return;
+  }
+  free(*dst);
+  *dst = copy;
+}
+
 void motiris_set_plugin_dir(MotirisAgent *a, const char *d) {
-  free(a->plugin_dir);
-  a->plugin_dir = sdup(d);
+  set_str(a, &a->plugin_dir, d);
 }
 void motiris_set_tools_enabled(MotirisAgent *a, int on) { a->tools_on = !!on; }
 int motiris_tools_enabled(MotirisAgent *a) { return a->tools_on; }
@@ -165,11 +181,21 @@ const char *motiris_plugin_dir(MotirisAgent *a) { return a->plugin_dir; }
 
 void motiris_add_provider(MotirisAgent *a, const MotirisProvider *p) {
   if (!p || !p->model || !p->base_url || a->nproviders >= 8) return;
+  /* Transactional: duplicate everything first; a failed allocation must
+   * not grow the fallback chain with half-initialized providers. */
+  char *name = sdup(p->name);
+  char *model = sdup(p->model);
+  char *base_url = sdup(p->base_url);
+  char *api_key = sdup(p->api_key);
+  if (!model || !base_url) {
+    free(name); free(model); free(base_url); free(api_key);
+    return;
+  }
   MotirisProvider *d = &a->providers[a->nproviders++];
-  d->name = sdup(p->name);
-  d->model = sdup(p->model);
-  d->base_url = sdup(p->base_url);
-  d->api_key = sdup(p->api_key);
+  d->name = name;
+  d->model = model;
+  d->base_url = base_url;
+  d->api_key = api_key;
 }
 int motiris_provider_count(MotirisAgent *a) { return a->nproviders; }
 
@@ -191,11 +217,21 @@ static size_t env_limit(const char *name, size_t dflt, size_t maximum) {
 
 MotirisAgent *motiris_new(void) {
   MotirisAgent *a = calloc(1, sizeof *a);
+  if (!a) return NULL;
+  /* Transactional construction: any required allocation failing must
+   * leave no partial Agent behind, so every caller's != NULL check holds. */
   const char *u = getenv("MOTIRIS_BASE_URL");
-  a->base_url = sdup(u && *u ? u : DEF_BASE_URL);
+  char *base_url = sdup(u && *u ? u : DEF_BASE_URL);
   const char *m = getenv("MOTIRIS_MODEL");
-  a->model = sdup(m && *m ? m : "gpt-4o-mini");
-  a->messages = cJSON_CreateArray();
+  char *model = sdup(m && *m ? m : "gpt-4o-mini");
+  cJSON *messages = cJSON_CreateArray();
+  if (!base_url || !model || !messages) {
+    free(base_url); free(model); cJSON_Delete(messages); free(a);
+    return NULL;
+  }
+  a->base_url = base_url;
+  a->model = model;
+  a->messages = messages;
   strcpy(a->transport, "auto");
   a->max_steps = 0;
   a->max_retries = 0;
@@ -245,7 +281,7 @@ void motiris_free(MotirisAgent *a) {
 }
 
 void motiris_set_model(MotirisAgent *a, const char *m) {
-  free(a->model); a->model = sdup(m);
+  set_str(a, &a->model, m);
 }
 const char *motiris_model(MotirisAgent *a) { return a->model; }
 int motiris_tool_count(MotirisAgent *a) { return a->ntools; }
@@ -253,13 +289,17 @@ const char *motiris_tool_name(MotirisAgent *a, int i) {
   return (i >= 0 && i < a->ntools) ? a->tools[i].name : NULL;
 }
 void motiris_set_base_url(MotirisAgent *a, const char *u) {
-  free(a->base_url); a->base_url = sdup(u);
+  set_str(a, &a->base_url, u);
 }
 void motiris_set_api_key(MotirisAgent *a, const char *k) {
-  free(a->api_key); a->api_key = sdup(k);
+  set_str(a, &a->api_key, k);
 }
 void motiris_set_transport(MotirisAgent *a, const char *n) {
-  snprintf(a->transport, sizeof a->transport, "%s", n ? n : "auto");
+  /* Format through a private buffer: n may be the Agent's own transport
+   * string, and overlapping snprintf source/destination is undefined. */
+  char tmp[sizeof a->transport];
+  snprintf(tmp, sizeof tmp, "%s", n ? n : "auto");
+  memcpy(a->transport, tmp, sizeof tmp);
 }
 const char *motiris_base_url(MotirisAgent *a) { return a->base_url; }
 const char *motiris_transport_name(MotirisAgent *a) { return a->transport; }
@@ -432,15 +472,19 @@ const char *motiris_last_error(MotirisAgent *a) {
 }
 
 static void set_error(MotirisAgent *a, const char *msg, const char *arg) {
-  free(a->last_error);
+  if (!a) return;
   size_t n = strlen(msg) + (arg ? strlen(arg) : 0) + 2;
-  a->last_error = malloc(n);
-  snprintf(a->last_error, n, msg, arg ? arg : "");
+  /* Prepare the replacement first: a failed diagnostic allocation must
+   * keep the previous error instead of writing through a NULL buffer. */
+  char *copy = malloc(n);
+  if (!copy) return;
+  snprintf(copy, n, msg, arg ? arg : "");
+  free(a->last_error);
+  a->last_error = copy;
 }
 
 void motiris_set_system(MotirisAgent *a, const char *sys) {
-  free(a->system);
-  a->system = sdup(sys);
+  set_str(a, &a->system, sys);
 }
 
 void motiris_append_system(MotirisAgent *a, const char *text) {
@@ -469,7 +513,12 @@ int motiris_set_reasoning_effort(MotirisAgent *a, const char *effort) {
     return -1;
   }
   if (!effort || !*effort || !strcmp(effort, "off")) a->reasoning_effort[0] = '\0';
-  else snprintf(a->reasoning_effort, sizeof a->reasoning_effort, "%s", effort);
+  else {
+    /* effort may alias a->reasoning_effort: stage the text first. */
+    char tmp[sizeof a->reasoning_effort];
+    snprintf(tmp, sizeof tmp, "%s", effort);
+    memcpy(a->reasoning_effort, tmp, sizeof tmp);
+  }
   return 0;
 }
 const char *motiris_reasoning_effort(MotirisAgent *a) {
@@ -483,7 +532,10 @@ int motiris_set_think_mode(MotirisAgent *a, const char *mode) {
     set_error(a, "%s", "think mode must be provider, on or off");
     return -1;
   }
-  snprintf(a->think_mode, sizeof a->think_mode, "%s", selected);
+  /* selected may alias a->think_mode: stage the text first. */
+  char tmp[sizeof a->think_mode];
+  snprintf(tmp, sizeof tmp, "%s", selected);
+  memcpy(a->think_mode, tmp, sizeof tmp);
   return 0;
 }
 const char *motiris_think_mode(MotirisAgent *a) { return a->think_mode; }
