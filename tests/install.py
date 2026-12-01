@@ -209,20 +209,23 @@ def checksum_failure_cases(root, url):
     expect_install_failure("checksum-tool-failure", root, url,
                            stderr_required="checksum mismatch",
                            extra_env={"PATH": str(stub) + ":" + os.environ.get("PATH", "")})
-    # unwritable TMPDIR dies before anything is fetched or written
-    readonly = root / "readonly-tmp"
-    readonly.mkdir()
-    readonly.chmod(0o555)
-    result = install(url, root / "case-readonly-tmp",
-                     extra_env={"TMPDIR": str(readonly / "denied")})
-    assert result.returncode != 0, result.stdout + result.stderr
-    assert not (root / "case-readonly-tmp/config/config.json").exists()
-    # unwritable prefix dies before configuration bootstrap
-    result = install(url, root / "case-readonly-prefix",
-                     "--prefix=" + str(readonly / "prefix"))
-    assert result.returncode != 0, result.stdout + result.stderr
-    assert "cannot create" in result.stderr, result.stderr
-    assert not (root / "case-readonly-prefix/config/config.json").exists()
+    # unwritable TMPDIR/prefix boundaries only bite for unprivileged users;
+    # root (compat containers) ignores permission bits, so these regression
+    # cases run only when effective uid is not 0.
+    if os.geteuid() != 0:
+        readonly = root / "readonly-tmp"
+        readonly.mkdir()
+        readonly.chmod(0o555)
+        result = install(url, root / "case-readonly-tmp",
+                         extra_env={"TMPDIR": str(readonly / "denied")})
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert not (root / "case-readonly-tmp/config/config.json").exists()
+        # unwritable prefix dies before configuration bootstrap
+        result = install(url, root / "case-readonly-prefix",
+                         "--prefix=" + str(readonly / "prefix"))
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert "cannot create" in result.stderr, result.stderr
+        assert not (root / "case-readonly-prefix/config/config.json").exists()
 
 
 def legacy_success_case(root, url):
