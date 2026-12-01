@@ -865,10 +865,15 @@ add phase-wise copies, so the byte metric is not a total-process RSS guarantee.
 Replay independently selects the whole active turn plus the newest complete
 older turns that fit. It never deletes live/checkpoint state and fails before
 transport if the active turn alone exceeds replay limits. Checkpoint restore
-calls `motiris_history_retain`, so a smaller live budget is enforced before the
-REPL/CLI reports its retained message count. Verbose mode diagnoses both live
-eviction and replay omission. The strict-C11 nofs probe exercises two complete
-turns with a four-message live/replay limit and no POSIX/file/libcurl backend.
+applies import-specialized retention: only turns strictly older than the
+newest complete turn are evicted, an only turn that itself exceeds the live
+budget is rejected instead of silently dropped, and any retention failure
+removes every imported message again, so a failed restore leaves the
+previously verified empty context byte-identical instead of half-loading it.
+Verbose mode diagnoses both live eviction and replay omission. The strict-C11
+nofs probe exercises eviction, fail-closed item/byte caps, transactional
+restore and two complete turns with a four-message live/replay limit and no
+POSIX/file/libcurl backend.
 
 Provider assistant history is canonicalized to `role`, `content` and
 `tool_calls` at ingestion. Other provider response metadata is not replayed or
@@ -887,10 +892,15 @@ round-trip plus ownership and corruption rejection without host file I/O.
 `src/harness/checkpoints.c` is the optional host stdio backend for CLI
 `-r/--save`, REPL `/resume`/interactive turns, and gateway restart/eviction.
 It delegates the same snapshot contract to the core codec and adds only
-bounded reads, mode-0600 writes, flush/`fsync` and atomic `rename`. The host
-backend is not linked into `build/nofs/core-nofs-test`. Caller-owned memory
-snapshots are volatile unless an embedder supplies its own bounded storage;
-they are not a durable RTOS/HAL implementation by themselves.
+bounded reads, mode-0600 writes, flush/`fsync` and atomic `rename`. Saves use
+a same-directory `mkstemp` temporary that is unique per call and created by
+that call, so failure cleanup can never unlink a residual or concurrent
+writer's file. Loads open with `O_NOFOLLOW|O_NONBLOCK` and verify a regular
+file via `fstat` before reading, so a FIFO, directory, device or socket path
+is rejected promptly instead of blocking the open. The host backend is not
+linked into `build/nofs/core-nofs-test`. Caller-owned memory snapshots are
+volatile unless an embedder supplies its own bounded storage; they are not
+a durable RTOS/HAL implementation by themselves.
 
 The full CLI defaults to `PERSISTENCE=1`. `PERSISTENCE=0` selects
 `src/harness/checkpoints_nofs.c` instead of the host backend and defines

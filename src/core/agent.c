@@ -786,6 +786,30 @@ int motiris_history_retain(MotirisAgent *a) {
   return history_retain(a, NULL);
 }
 
+/* Import-time retention for restored contexts (core-internal symbol used by
+ * checkpoint.c): live limits are applied while the newest complete turn is
+ * protected, so only strictly older turns can ever be evicted.  Snapshot
+ * validation guarantees the imported array starts with a user message and
+ * ends assistant-terminated, so the newest turn starts at the last user
+ * message.  When the newest turn itself exceeds the live caps the import
+ * fails instead of silently dropping it; every failure also removes all
+ * imported messages again so a failed restore cannot leave the target
+ * context half-loaded (callers only import into an empty context). */
+int motiris_history_import_retain(MotirisAgent *a) {
+  if (!a) return -1;
+  a->history_error = 0;
+  cJSON *active = NULL;
+  for (cJSON *m = a->messages->child; m; m = m->next)
+    if (!strcmp(message_role(m), "user")) active = m;
+  if (history_retain(a, active)) {
+    cJSON *message;
+    while ((message = cJSON_DetachItemFromArray(a->messages, 0)) != NULL)
+      cJSON_Delete(message);
+    return -1;
+  }
+  return 0;
+}
+
 int motiris_set_history_limits(MotirisAgent *a, size_t max_messages,
                                size_t max_bytes) {
   if (!a || !max_messages || max_messages > HISTORY_MAX_MESSAGES ||

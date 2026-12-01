@@ -40,14 +40,17 @@ int motiris_session_save(const char *path, MotirisAgent *agent,
     return -1;
 
   /* Keep the temporary basename short: gateway IDs can already produce a
-   * 244-byte final filename, leaving no room for a suffix under NAME_MAX. */
+   * 244-byte final filename, leaving no room for a suffix under NAME_MAX.
+   * mkstemp owns creation: the name is unique per call (concurrent saves
+   * and residual files cannot collide) and was created by this call, so the
+   * failure cleanup below can never unlink another writer's buffer. */
   const char *slash = strrchr(path, '/');
   size_t dir_len = slash ? (size_t)(slash - path) + 1 : 0;
   temporary = malloc(dir_len + 64);
   if (!temporary) { fail(error, SAVE_ERROR); goto out; }
-  snprintf(temporary, dir_len + 64, "%.*s.motiris-checkpoint-%ld.tmp",
+  snprintf(temporary, dir_len + 64, "%.*s.motiris-checkpoint-%ld-XXXXXX",
            (int)dir_len, path, (long)getpid());
-  fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+  fd = mkstemp(temporary);
   if (fd < 0) { fail(error, SAVE_ERROR); goto out; }
   size_t written = 0;
   while (written < length) {
@@ -67,6 +70,8 @@ int motiris_session_save(const char *path, MotirisAgent *agent,
 
 out:
   if (fd >= 0) close(fd);
+  /* Unlink only a temporary this call created via mkstemp: a failure here
+   * must never delete pre-existing files that merely share the directory. */
   if (rc && temporary) unlink(temporary);
   free(temporary);
   free(printed);
@@ -90,7 +95,10 @@ int motiris_session_checkpoint(const char *sub, const char *id,
 
 static char *read_snapshot(const char *path, size_t *length,
                            const char **error) {
-  int fd = open(path, O_RDONLY | O_NOFOLLOW);
+  /* O_NOFOLLOW plus O_NONBLOCK: the open of a FIFO (or any non-regular
+   * path that can stall in the kernel) must never block before the
+   * fstat regular-file check rejects it. */
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
   if (fd < 0) { fail(error, "cannot open session snapshot"); return NULL; }
   struct stat st;
   if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
