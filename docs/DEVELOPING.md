@@ -862,6 +862,20 @@ an over-budget request. Serialized measurement uses one bounded temporary
 record at a time; cJSON trees, request duplicates and printed request bodies
 add phase-wise copies, so the byte metric is not a total-process RSS guarantee.
 
+Run-time evictions are cancel-safe: while `motiris_run` is active after its
+run-tail capture, `drop_oldest_turn` chains evicted complete turns into a
+per-Agent zero-allocation journal instead of freeing them (stashed nodes are
+only relinked via their own `next`/`prev` fields, and the journal never
+exceeds the history caps because it only ever holds nodes that were live at
+entry). Cancellation splices the journal back at the head of the live
+history, restoring the run-entry context byte-identically and preserving
+the documented “keep the history that existed at run entry” rollback contract;
+successful and failed runs commit the evictions, entry retention before the
+capture stays committed bounded policy, and `motiris_free` commits any
+leftover journal. The strict-C11 nofs probe drives item- and byte-cap forced
+evictions to cancellation and byte-compares the restored entry state across
+single, byte-budget and partially evicted multi-turn histories.
+
 Replay independently selects the whole active turn plus the newest complete
 older turns that fit. It never deletes live/checkpoint state and fails before
 transport if the active turn alone exceeds replay limits. Checkpoint restore

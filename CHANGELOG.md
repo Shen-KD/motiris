@@ -146,6 +146,20 @@ published by `.github/workflows/release.yml`.
 
 ### Fixed
 
+- Cancellation restores run-time history retention exactly (#43): turns
+  evicted while a run is active to make room for its assistant/tool messages
+  were freed on the spot, so a cooperative cancel rolled back only the new
+  tail and the pre-run turns were lost permanently, violating the documented
+  "keep the history that existed at run entry" contract. While a run is
+  active, `motiris_run` defers its own evictions into a zero-allocation
+  per-agent journal (stashed nodes are only relinked and stay bounded by the
+  live caps); cancellation splices them back byte-identically, completed and
+  failed runs commit them, and entry retention before the run-tail capture
+  remains committed bounded policy. Strict-C11 nofs regressions cover
+  item-cap and byte-cap cancellation restores, multiple older turns with only
+  part evicted, a too-small post-cancel retry failing closed, and checkpoint
+  export/replay of the committed retry. Stash-reversed probes reproduce the
+  old data loss on the pre-fix core.
 - Snapshot restore is transactional and newest-turn-safe (#43): retention on
   import evicts only turns strictly older than the newest complete turn, an
   only turn that itself exceeds the live item/byte caps is rejected with a
