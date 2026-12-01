@@ -423,6 +423,176 @@ int main(void) {
   free(roundtrip);
   free(snapshot);
 
+  /* Transactional snapshot import: retention that cannot keep the newest
+   * complete turn must reject the whole restore, and every failure must
+   * leave the verified-empty target context untouched instead of dropping
+   * or half-loading it.  Item and byte caps are both covered; the block owns
+   * every agent and buffer it creates and leaves the mainline `a` intact. */
+  {
+    MotirisAgent *tight = NULL, *two = NULL, *partial = NULL, *bytes_fit = NULL,
+                 *bytes_tight = NULL, *degenerate = NULL, *degen_tight = NULL;
+    char *only = NULL, *both = NULL, *degen = NULL;
+    size_t only_len = 0, both_len = 0, degen_len = 0, loaded = 0, newest_bytes = 0;
+    const char *err = NULL;
+
+    if (motiris_session_export(a, "only-turn", &only, &only_len, &err) || !only) {
+      fprintf(stderr, "core-nofs: re-export failed: %s\n", err ? err : "?");
+      goto import_fail;
+    }
+    tight = motiris_new();
+    if (!tight) goto import_fail;
+    if (motiris_set_history_limits(tight, 3, 1024 * 1024) ||
+        motiris_session_import(tight, only, only_len, "only-turn",
+                               &loaded, &err) == 0 ||
+        !err || !strstr(err, "budget exceeded") ||
+        cJSON_GetArraySize(motiris_messages(tight)) != 0) {
+      fprintf(stderr, "core-nofs: over-cap newest turn was not fail-closed: %s\n",
+              err ? err : "no diagnostic");
+      goto import_fail;
+    }
+    if (motiris_set_history_limits(tight, 4, 1024 * 1024) ||
+        motiris_session_import(tight, only, only_len, "only-turn",
+                               &loaded, &err) ||
+        loaded != 4 || cJSON_GetArraySize(motiris_messages(tight)) != 4) {
+      fprintf(stderr, "core-nofs: fitting snapshot rejected after fail-closed: %s\n",
+              err ? err : "?");
+      goto import_fail;
+    }
+    motiris_free(tight);
+    tight = NULL;
+
+    two = motiris_new();
+    if (!two) goto import_fail;
+    motiris_set_transport(two, "echo");
+    motiris_add_user(two, "older turn");
+    if (motiris_run(two)) {
+      fprintf(stderr, "core-nofs: two-turn run: %s\n", motiris_last_error(two));
+      goto import_fail;
+    }
+    motiris_add_user(two, "newest turn");
+    if (motiris_run(two) ||
+        motiris_session_export(two, "two-turns", &both, &both_len, &err) || !both) {
+      fprintf(stderr, "core-nofs: two-turn export failed: %s\n",
+              err ? err : "run/export failed");
+      goto import_fail;
+    }
+
+    /* Newest-turn bytes use the same compact accounting as live retention:
+     * every message from the last user role to the end of the history. */
+    cJSON *ms = motiris_messages(two);
+    cJSON *turn_start = NULL;
+    for (cJSON *m = ms ? ms->child : NULL; m; m = m->next) {
+      const char *role = cJSON_GetStringValue(
+          cJSON_GetObjectItemCaseSensitive(m, "role"));
+      if (role && !strcmp(role, "user")) turn_start = m;
+    }
+    if (!turn_start) {
+      fprintf(stderr, "core-nofs: cannot locate the newest turn\n");
+      goto import_fail;
+    }
+    for (cJSON *m = turn_start; m; m = m->next) {
+      char *printed = cJSON_PrintUnformatted(m);
+      if (!printed) goto import_fail;
+      newest_bytes += strlen(printed);
+      free(printed);
+    }
+
+    partial = motiris_new();
+    bytes_fit = motiris_new();
+    bytes_tight = motiris_new();
+    if (!partial || !bytes_fit || !bytes_tight) goto import_fail;
+    if (motiris_set_history_limits(partial, 3, 1024 * 1024) ||
+        motiris_session_import(partial, both, both_len, "two-turns",
+                               &loaded, &err) ||
+        loaded != 2 || cJSON_GetArraySize(motiris_messages(partial)) != 2) {
+      fprintf(stderr, "core-nofs: older-turn eviction failed: %s\n",
+              err ? err : "?");
+      goto import_fail;
+    }
+    cJSON *kept = motiris_messages(partial)->child;
+    const char *kept_content = cJSON_GetStringValue(
+        cJSON_GetObjectItemCaseSensitive(kept, "content"));
+    if (!kept_content || strcmp(kept_content, "newest turn")) {
+      fprintf(stderr, "core-nofs: eviction kept the wrong turn\n");
+      goto import_fail;
+    }
+    if (motiris_set_history_limits(bytes_fit, 256, newest_bytes) ||
+        motiris_session_import(bytes_fit, both, both_len, "two-turns",
+                               &loaded, &err) || loaded != 2) {
+      fprintf(stderr, "core-nofs: byte-cap eviction failed: %s\n",
+              err ? err : "?");
+      goto import_fail;
+    }
+    if (motiris_set_history_limits(bytes_tight, 256, newest_bytes ? newest_bytes - 1 : 0) ||
+        motiris_session_import(bytes_tight, both, both_len, "two-turns",
+                               &loaded, &err) == 0 ||
+        !err || !strstr(err, "budget exceeded") ||
+        cJSON_GetArraySize(motiris_messages(bytes_tight)) != 0) {
+      fprintf(stderr, "core-nofs: byte-cap newest turn not fail-closed: %s\n",
+              err ? err : "no diagnostic");
+      goto import_fail;
+    }
+
+    /* Degenerate consecutive-user exports import while they fit, but the
+     * unanswerable extra-user prefix is never evicted to make them fit. */
+    degenerate = motiris_new();
+    degen_tight = motiris_new();
+    if (!degenerate || !degen_tight) goto import_fail;
+    motiris_set_transport(degenerate, "echo");
+    motiris_add_user(degenerate, "first");
+    motiris_add_user(degenerate, "second");
+    if (motiris_run(degenerate) ||
+        motiris_session_export(degenerate, "degenerate", &degen, &degen_len,
+                               &err) || !degen) {
+      fprintf(stderr, "core-nofs: consecutive-user export failed\n");
+      goto import_fail;
+    }
+    if (motiris_set_history_limits(degen_tight, 2, 1024 * 1024) ||
+        motiris_session_import(degen_tight, degen, degen_len, "degenerate",
+                               &loaded, &err) == 0 ||
+        !err || !strstr(err, "budget exceeded") ||
+        cJSON_GetArraySize(motiris_messages(degen_tight)) != 0) {
+      fprintf(stderr, "core-nofs: degenerate prefix evicted an active turn: %s\n",
+              err ? err : "no diagnostic");
+      goto import_fail;
+    }
+    if (motiris_set_history_limits(degen_tight, 16, 1024 * 1024) ||
+        motiris_session_import(degen_tight, degen, degen_len, "degenerate",
+                               &loaded, &err) || loaded != 5) {
+      fprintf(stderr, "core-nofs: fitting degenerate snapshot rejected: %s\n",
+              err ? err : "?");
+      goto import_fail;
+    }
+
+    free(degen);
+    free(both);
+    free(only);
+    motiris_free(degenerate);
+    motiris_free(degen_tight);
+    motiris_free(bytes_tight);
+    motiris_free(bytes_fit);
+    motiris_free(partial);
+    motiris_free(two);
+    tight = NULL;
+    goto import_done;
+
+  import_fail:
+    free(degen);
+    free(both);
+    free(only);
+    motiris_free(degenerate);
+    motiris_free(degen_tight);
+    motiris_free(bytes_tight);
+    motiris_free(bytes_fit);
+    motiris_free(partial);
+    motiris_free(two);
+    motiris_free(tight);
+    motiris_free(a);
+    return 1;
+
+  import_done:;
+  }
+
   /* Cancellation after a completed tool call rolls back that call and its
    * assistant message, but retains the active user instruction for a retry. */
   MotirisAgent *d = motiris_new();

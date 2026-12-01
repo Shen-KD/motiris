@@ -271,7 +271,11 @@ int  motiris_session_list(const char *sub, const char *term);   /* prints */
  * buffer owned by the caller; length excludes the NUL. Import requires that
  * snapshot[length] is readable and NUL, and applies the same 1 MiB / 256
  * message / 256 KiB record limits and full-turn validation as file restore.
- * No storage is retained by the core; the caller supplies any persistence. */
+ * Import retention is transactional: it evicts only turns strictly older
+ * than the newest complete turn, fails when that newest turn itself exceeds
+ * the live caps, and on any failure leaves the previously empty context
+ * untouched. No storage is retained by the core; the caller supplies any
+ * persistence. */
 int  motiris_session_export(MotirisAgent *agent, const char *session_id,
                             char **snapshot, size_t *length,
                             const char **error);
@@ -284,9 +288,13 @@ int  motiris_session_append(const char *sub, const char *id, char tag,
 /* Versioned JSON snapshots: 1 MiB / 256 messages / 256 KiB per record.
  * Save atomically replaces path; load requires an empty agent context and
  * validates roles, tool pairing, ownership and integrity before restoring.
- * session_id may be NULL/empty for standalone CLI files. PERSISTENCE=0
- * replaces these host-file entry points with fixed-error, no-I/O stubs;
- * the portable memory export/import API above remains in the core library. */
+ * Save uses a per-call mkstemp temporary in the target directory (unique
+ * and created by this call, so failure cleanup can never delete a foreign
+ * file); loads open with O_NONBLOCK and accept bounded regular files only,
+ * so a FIFO can never block a restore. session_id may be NULL/empty for
+ * standalone CLI files. PERSISTENCE=0 replaces these host-file entry points
+ * with fixed-error, no-I/O stubs; the portable memory export/import API
+ * above remains in the core library. */
 int  motiris_session_save(const char *path, MotirisAgent *agent,
                           const char *session_id, const char **error);
 int  motiris_session_checkpoint(const char *sub, const char *id,

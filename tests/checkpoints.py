@@ -176,8 +176,9 @@ def main():
             original_bytes = snapshot_path.read_bytes()
             if stat.S_IMODE(snapshot_path.stat().st_mode) != 0o600:
                 raise AssertionError("snapshot permissions are not 0600")
-            if list(root.glob(".motiris-checkpoint-*.tmp")):
-                raise AssertionError("temporary snapshot left behind")
+            leftovers = [p for p in root.glob(".motiris-checkpoint-*") if p.is_file()]
+            if leftovers:
+                raise AssertionError("temporary snapshot left behind: %r" % leftovers)
             snapshot = json.loads(original_bytes)
             messages = snapshot["messages"]
             if [m["role"] for m in messages] != ["user", "assistant", "tool", "assistant"]:
@@ -292,6 +293,31 @@ def main():
                    env, expected=1)
             if snapshot_path.read_bytes() != original_bytes:
                 raise AssertionError("failed turn replaced the last valid snapshot")
+
+            # A FIFO must be rejected before open() can block a restore
+            # indefinitely; only bounded regular files are restorable.
+            fifo = root / "fifo.log"
+            os.mkfifo(str(fifo))
+            rejected = invoke(["-r", str(fifo)] + common, env, expected=2)
+            if "not a regular file" not in rejected.stderr:
+                raise AssertionError("fifo restore diagnostic: %s" % rejected.stderr)
+
+            # A failed atomic save cleans only the temporary file that this
+            # call created; a pre-existing foreign sibling stays byte-identical
+            # and no fresh temporary is left behind.
+            sentinel = root / ".motiris-checkpoint-999999-foreign"
+            sentinel.write_bytes(b"keep")
+            blocked = root / "blocked.log"
+            blocked.mkdir()
+            failed = invoke(["-p", "bump", "--save", str(blocked)] + common,
+                            env, expected=1)
+            if "cannot save" not in failed.stderr:
+                raise AssertionError("save-failure diagnostic: %s" % failed.stderr)
+            if sentinel.read_bytes() != b"keep":
+                raise AssertionError("failed save damaged a foreign temporary")
+            if list(root.glob(".motiris-checkpoint-*")) != [sentinel]:
+                raise AssertionError("failed save left its own temporary behind")
+            blocked.rmdir()
 
             repl = invoke(["-i", "--transport", "echo", "--no-tools", "--no-plugin"],
                           env, input_text="/resume %s\n/exit\n" % snapshot_path)

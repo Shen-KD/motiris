@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Core-internal symbol defined in agent.c: import-time retention protects
+ * the newest complete turn and rolls a failed restore back to empty. */
+int motiris_history_import_retain(MotirisAgent *agent);
+
 #define SNAPSHOT_FORMAT "motiris-full-turn"
 #define SNAPSHOT_VERSION 1
 #define SNAPSHOT_MAX_BYTES (1024 * 1024)
@@ -282,7 +286,10 @@ int motiris_session_import(MotirisAgent *agent, const char *snapshot,
   }
   cJSON_Delete(copy);
   cJSON_Delete(root);
-  if (motiris_history_retain(agent)) {
+  /* Transactional retention: import-time limits evict only turns older than
+   * the newest complete turn, and any failure removes everything again so the
+   * previously verified empty context is preserved byte-identically. */
+  if (motiris_history_import_retain(agent)) {
     const char *message = motiris_last_error(agent);
     return fail(error, *message ? message : "history retention failed");
   }

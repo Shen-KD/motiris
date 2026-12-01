@@ -146,6 +146,24 @@ published by `.github/workflows/release.yml`.
 
 ### Fixed
 
+- Snapshot restore is transactional and newest-turn-safe (#43): retention on
+  import evicts only turns strictly older than the newest complete turn, an
+  only turn that itself exceeds the live item/byte caps is rejected with a
+  bounded diagnostic instead of silently dropping every message, and any
+  retention failure removes the imported records again so a failed restore
+  leaves the previously empty context byte-identical. Previously a failed
+  import could leave the target half-loaded and an over-cap restore could
+  report success with an empty history. Strict-C11 nofs regression covers
+  item and byte caps, older-turn-only eviction and degenerate consecutive-user
+  snapshots.
+- Host snapshot saves and loads are collision- and blocking-safe (#43): atomic
+  saves use a same-directory `mkstemp` temporary unique to and created by each
+  call, so failure cleanup can no longer `unlink` a residual file or another
+  writer's buffer, and concurrent saves no longer share a pid-based name.
+  Loads open with `O_NONBLOCK` and verify a regular file via `fstat` first, so
+  a FIFO (or any non-regular path) is rejected promptly instead of blocking
+  the restore indefinitely. CLI regression creates a colliding foreign temp
+  file plus a blocked rename target, and restores from a FIFO.
 - `motiris set config` compaction limit edits now enforce the same contract
   the loader applies (#74): compaction_threshold 4..256, compaction_keep
   1..128, compaction_max_chars 256..65536, plus the keep-below-threshold
