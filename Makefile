@@ -149,6 +149,24 @@ test-memory: motiris
 	./build/memory-unit
 	python3 tests/memory.py
 
+# Direct core string-setter API regression: self-assignment and alias
+# safety, fixed-capacity truncation, transactional OOM semantics (#81).
+test-core-api: motiris
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o build/core-api-unit \
+		tests/core_api_unit.c src/vendor/cJSON.o libmotiris_core.a \
+		$(LDFLAGS) $(THREAD_FLAGS)
+	build/core-api-unit
+
+build/alloc_fail.so: tests/alloc_fail.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) -shared -fPIC -o $@ $< -ldl
+
+# Allocation fault-injection sweep: one failed allocation per process
+# round must keep the constructor/setter/error contracts intact (#81).
+test-setters-oom: test-core-api build/alloc_fail.so
+	sh tests/setters_oom.sh
+
 # Optional host-backed vision tool; clean rebuild isolates its compile flag.
 test-vision:
 	$(MAKE) clean
@@ -211,7 +229,7 @@ test-docker:
 
 clean:
 	rm -f motiris *.a build/memory-unit build/filetools-unit build/webtools-parser \
-		build/repl_drop_async_wake.so \
+		build/core-api-unit build/alloc_fail.so build/repl_drop_async_wake.so \
 		examples/hello_plugin.so plugins/context_compaction/context_compaction.so
 	rm -rf build/nofs
 	find src deps -name '*.o' -delete
