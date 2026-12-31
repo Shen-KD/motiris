@@ -121,11 +121,13 @@ test-provider-retry: motiris
 	python3 tests/provider_retry.py
 
 # Same-process env-file ownership across config-home reloads plus CLI expansion.
+CONFIG_ENV_TEST_CFLAGS ?= $(CFLAGS)
+CONFIG_ENV_TEST_LDFLAGS ?= $(LDFLAGS)
 test-config-env: motiris
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o build/config-env-reload \
+	$(CC) $(CONFIG_ENV_TEST_CFLAGS) $(CPPFLAGS) -o build/config-env-reload \
 		tests/config_env_reload.c src/vendor/cJSON.o libmotiris_core.a \
-		$(LDFLAGS) $(THREAD_FLAGS)
+		$(CONFIG_ENV_TEST_LDFLAGS) $(THREAD_FLAGS)
 	build/config-env-reload
 	python3 tests/config_env.py
 
