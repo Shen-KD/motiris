@@ -16,6 +16,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #ifndef MOTIRIS_NO_FILESYSTEM
 #include <errno.h>
@@ -33,71 +34,215 @@ static char *config_dir(void) {
   if (h && *h) return strdup(h);
   const char *home = getenv("HOME");
   if (!home) home = ".";
-  size_t n = strlen(home) + 16;
+  size_t home_len = strlen(home);
+  if (home_len > SIZE_MAX - sizeof("/.motiris")) return NULL;
+  size_t n = home_len + sizeof("/.motiris");
   char *p = malloc(n);
-  snprintf(p, n, "%s/.motiris", home);
+  if (!p) return NULL;
+  int written = snprintf(p, n, "%s/.motiris", home);
+  if (written < 0 || (size_t)written >= n) {
+    free(p);
+    return NULL;
+  }
   return p;
 }
 
-/* Only keys whose provenance changes config.json precedence need tracking. */
-static char file_envs[3][32];
+/* Track every value injected by the env file, not only precedence keys.
+ * A reload replaces tracked values in place, then removes only keys absent
+ * from the new file. A same-value setenv has no observable provenance change;
+ * only a different-value shell modification transfers ownership. */
+#define ENV_FILE_MAX_KEYS 64
+#define ENV_FILE_TRACK_MAX_KEYS (2 * ENV_FILE_MAX_KEYS)
+#define ENV_FILE_KEY_MAX 128
+struct file_env {
+  char *key;
+  char *value;
+};
+struct staged_file_env {
+  struct file_env env;
+  int retain_current;
+};
+static struct file_env file_envs[ENV_FILE_TRACK_MAX_KEYS];
+static struct staged_file_env staged_file_envs[ENV_FILE_MAX_KEYS];
 static int n_file_envs;
+static int n_staged_file_envs;
 
-static int precedence_key(const char *key) {
-  return !strcmp(key, "MOTIRIS_MODEL") ||
-         !strcmp(key, "MOTIRIS_BASE_URL") ||
-         !strcmp(key, "MOTIRIS_GOAL_CHECK");
+static int file_env_index(const char *key) {
+  for (int i = 0; i < n_file_envs; i++)
+    if (!strcmp(file_envs[i].key, key)) return i;
+  return -1;
+}
+
+static int staged_file_env_index(const char *key) {
+  for (int i = 0; i < n_staged_file_envs; i++)
+    if (!strcmp(staged_file_envs[i].env.key, key)) return i;
+  return -1;
+}
+
+static void begin_file_env_reload(void) {
+  n_staged_file_envs = 0;
+}
+
+static void finish_file_env_reload(void) {
+  struct file_env retained[ENV_FILE_TRACK_MAX_KEYS];
+  int n_retained = 0;
+  for (int i = 0; i < n_file_envs; i++) {
+    int staged = staged_file_env_index(file_envs[i].key);
+    if (staged < 0) {
+      const char *current = getenv(file_envs[i].key);
+      if (current && !strcmp(current, file_envs[i].value) &&
+          unsetenv(file_envs[i].key)) {
+        retained[n_retained++] = file_envs[i];
+        fprintf(stderr,
+                "motiris: unable to remove env file entry %.127s; "
+                "retaining actual value provenance\n", file_envs[i].key);
+        continue;
+      }
+    }
+    if (staged < 0 || !staged_file_envs[staged].retain_current) {
+      free(file_envs[i].key);
+      free(file_envs[i].value);
+    }
+  }
+  for (int i = 0; i < n_staged_file_envs; i++)
+    file_envs[i] = staged_file_envs[i].env;
+  for (int i = 0; i < n_retained; i++)
+    file_envs[n_staged_file_envs + i] = retained[i];
+  n_file_envs = n_staged_file_envs + n_retained;
+  n_staged_file_envs = 0;
+}
+
+static void abort_file_env_reload(void) {
+  for (int i = 0; i < n_staged_file_envs; i++) {
+    struct staged_file_env *staged = &staged_file_envs[i];
+    if (staged->retain_current) continue;
+    int old = file_env_index(staged->env.key);
+    const char *current = getenv(staged->env.key);
+    int restore_failed = 0;
+    if (current && !strcmp(current, staged->env.value)) {
+      if (old >= 0)
+        restore_failed = setenv(staged->env.key, file_envs[old].value, 1);
+      else
+        restore_failed = unsetenv(staged->env.key);
+    }
+    if (restore_failed) {
+      /* The actual value is still ours. Keep its truthful provenance instead
+       * of claiming the old file value survived an incomplete rollback. */
+      fprintf(stderr,
+              "motiris: env rollback incomplete for %.127s; "
+              "retaining actual value provenance\n", staged->env.key);
+      if (old >= 0) {
+        free(file_envs[old].key);
+        free(file_envs[old].value);
+        file_envs[old] = staged->env;
+      } else {
+        /* setenv_default reserves this slot before applying a new key. */
+        file_envs[n_file_envs++] = staged->env;
+      }
+      continue;
+    }
+    free(staged->env.key);
+    free(staged->env.value);
+  }
+  n_staged_file_envs = 0;
+}
+
+static int file_env_rollback_capacity(void) {
+  int needed = n_file_envs;
+  for (int i = 0; i < n_staged_file_envs; i++) {
+    struct staged_file_env *staged = &staged_file_envs[i];
+    if (!staged->retain_current && file_env_index(staged->env.key) < 0)
+      needed++;
+  }
+  return needed < ENV_FILE_TRACK_MAX_KEYS;
 }
 
 static void setenv_default(const char *key, const char *val) {
-  if (val && *val && !getenv(key)) {
-    setenv(key, val, 0);
-    if (precedence_key(key) && n_file_envs < 3)
-      snprintf(file_envs[n_file_envs++], 32, "%.31s", key);
+  if (!val || !*val) return;
+  if (staged_file_env_index(key) >= 0) return; /* first file entry wins */
+  int old = file_env_index(key);
+  const char *current = getenv(key);
+  if (current && (old < 0 || strcmp(current, file_envs[old].value)))
+    return; /* pre-existing or explicitly changed shell value */
+  if (strlen(key) >= ENV_FILE_KEY_MAX ||
+      n_staged_file_envs >= ENV_FILE_MAX_KEYS ||
+      (old < 0 && !file_env_rollback_capacity())) {
+    fprintf(stderr, "motiris: env file key limit reached; entry skipped\n");
+    return;
   }
+  if (old >= 0) {
+    staged_file_envs[n_staged_file_envs].env = file_envs[old];
+    staged_file_envs[n_staged_file_envs].retain_current = 1;
+    n_staged_file_envs++;
+  }
+  char *owned_key = strdup(key);
+  char *owned_value = strdup(val);
+  if (!owned_key || !owned_value) {
+    free(owned_key);
+    free(owned_value);
+    fprintf(stderr, "motiris: unable to retain env file entry\n");
+    return;
+  }
+  if (setenv(key, val, 1)) {
+    free(owned_key);
+    free(owned_value);
+    fprintf(stderr, "motiris: unable to apply env file entry\n");
+    return;
+  }
+  int staged = old >= 0 ? staged_file_env_index(key) : n_staged_file_envs++;
+  staged_file_envs[staged].env.key = owned_key;
+  staged_file_envs[staged].env.value = owned_value;
+  staged_file_envs[staged].retain_current = 0;
 }
 
-/* 1 = shell-exported (wins over config.json); 0 = unset or from env file */
+/* 1 = shell-exported (wins over config.json); 0 = unset or unchanged file value */
 static int env_overrides(const char *key) {
-  if (!getenv(key)) return 0;
-  for (int i = 0; i < n_file_envs; i++)
-    if (!strcmp(file_envs[i], key)) return 0;
-  return 1;
+  const char *current = getenv(key);
+  if (!current) return 0;
+  int i = file_env_index(key);
+  return i < 0 || strcmp(current, file_envs[i].value) != 0;
 }
 
 /* parse KEY=VALUE lines; apply MOTIRIS_* vars as defaults.
  * Expansion is bounded and copies replacements before moving overlapping
- * inline defaults. Invalid/recursive entries are skipped with no value dump. */
+ * inline defaults. Invalid/recursive entries are skipped with no value dump;
+ * allocation failures abort the reload. */
 #define ENV_EXPANSION_MAX 64
+enum { ENV_EXPANSION_OK, ENV_EXPANSION_INVALID, ENV_EXPANSION_NOMEM };
 static int expand_var(char *v, size_t cap) {
   for (int expansions = 0; expansions < ENV_EXPANSION_MAX; expansions++) {
     char *dollar = strchr(v, '$');
-    if (!dollar || dollar[1] != '{') return 0;
+    if (!dollar || dollar[1] != '{') return ENV_EXPANSION_OK;
     char *end = strchr(dollar, '}');
-    if (!end) return -1;
+    if (!end) return ENV_EXPANSION_INVALID;
     *end = '\0';
     char *name = dollar + 2;
     const char *dflt = NULL;
     char *dash = strstr(name, ":-");
     if (dash) { *dash = '\0'; dflt = dash + 2; }
-    if (!*name) return -1;
+    if (!*name) return ENV_EXPANSION_INVALID;
     const char *val = getenv(name);
     const char *use = (val && *val) ? val : (dflt ? dflt : "");
     size_t used = strlen(use), tail = strlen(end + 1);
-    if (used + tail + (size_t)(dollar - v) + 1 > cap) return -1;
+    if (used + tail + (size_t)(dollar - v) + 1 > cap)
+      return ENV_EXPANSION_INVALID;
     char *replacement = malloc(used + 1);
-    if (!replacement) return -1;
+    if (!replacement) return ENV_EXPANSION_NOMEM;
     memcpy(replacement, use, used + 1);
     memmove(dollar + used, end + 1, tail + 1);
     memcpy(dollar, replacement, used);
     free(replacement);
   }
-  return -1;
+  return ENV_EXPANSION_INVALID;
 }
 
-static void load_env_file(const char *path) {
+static int load_env_file(const char *path) {
   FILE *f = fopen(path, "r");
-  if (!f) return;
+  if (!f) {
+    if (errno == ENOENT) return 0;
+    fprintf(stderr, "motiris: %s: unable to open env file; reload aborted\n", path);
+    return -1;
+  }
   char line[4096];
   while (fgets(line, sizeof line, f)) {
     if (!strchr(line, '\n') && !feof(f)) {
@@ -118,22 +263,54 @@ static void load_env_file(const char *path) {
     while (*v == ' ' || *v == '\t') v++;
     size_t vl = strlen(v);
     while (vl && (v[vl - 1] == '\n' || v[vl - 1] == '\r')) v[--vl] = '\0';
-    if (expand_var(v, sizeof line - (size_t)(v - line))) {
+    int expansion = expand_var(v, sizeof line - (size_t)(v - line));
+    if (expansion == ENV_EXPANSION_NOMEM) {
+      fprintf(stderr, "motiris: %s: expansion allocation failed; reload aborted\n",
+              path);
+      fclose(f);
+      return -1;
+    }
+    if (expansion != ENV_EXPANSION_OK) {
       fprintf(stderr, "motiris: %s: invalid or recursive expansion skipped\n",
               path);
       continue;
     }
     if (!strncmp(k, "MOTIRIS_", 8) && *v) setenv_default(k, v);
   }
+  if (ferror(f)) {
+    fprintf(stderr, "motiris: %s: env file read failed; reload aborted\n", path);
+    fclose(f);
+    return -1;
+  }
   fclose(f);
+  return 0;
 }
 
 void motiris_load_env(void) {
   char *d = config_dir();
-  size_t n = strlen(d) + 16;
+  if (!d) return;
+  size_t dir_len = strlen(d);
+  if (dir_len > SIZE_MAX - sizeof("/env")) {
+    free(d);
+    return;
+  }
+  size_t n = dir_len + sizeof("/env");
   char *p = malloc(n);
-  snprintf(p, n, "%s/env", d);
-  load_env_file(p);
+  if (!p) {
+    free(d);
+    return;
+  }
+  int written = snprintf(p, n, "%s/env", d);
+  if (written < 0 || (size_t)written >= n) {
+    free(p);
+    free(d);
+    return;
+  }
+  begin_file_env_reload();
+  if (load_env_file(p))
+    abort_file_env_reload();
+  else
+    finish_file_env_reload();
   free(p);
   free(d);
 }
@@ -209,9 +386,24 @@ static void load_system_documents(MotirisAgent *a, const char *dir) {
 void motiris_apply_config(MotirisAgent *a) {
   int tools_forced_off = !motiris_tools_enabled(a);
   char *d = config_dir();
-  size_t n = strlen(d) + 32;
+  if (!d) return;
+  size_t dir_len = strlen(d);
+  if (dir_len > SIZE_MAX - sizeof("/config.json")) {
+    free(d);
+    return;
+  }
+  size_t n = dir_len + sizeof("/config.json");
   char *p = malloc(n);
-  snprintf(p, n, "%s/config.json", d);
+  if (!p) {
+    free(d);
+    return;
+  }
+  int written = snprintf(p, n, "%s/config.json", d);
+  if (written < 0 || (size_t)written >= n) {
+    free(p);
+    free(d);
+    return;
+  }
   FILE *f = fopen(p, "r");
   if (!f) { load_system_documents(a, d); free(p); free(d); return; }
   fseek(f, 0, SEEK_END);
