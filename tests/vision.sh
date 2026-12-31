@@ -248,8 +248,10 @@ try:
             cwd=workspace, env=base_env, text=True, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=20)
         assert null_base.returncode == 0, (null_base.stdout, null_base.stderr)
-        assert len(vision_requests) == before_null_base + 1
-        assert vision_requests[-1][1:] == ("vision", other_port)
+        assert len(vision_requests) == before_null_base + 3
+        assert vision_requests[-3][1:] == ("vision", other_port)
+        assert vision_requests[-2][1:] == ("vision", other_port)
+        assert vision_requests[-1][1:] == ("none", other_port)
 
         # Malformed/userinfo endpoints are rejected before any request.
         before = len(vision_requests)

@@ -498,19 +498,20 @@ static char *vision_call(const char *args_json, void *ud) {
     return err_json("vision model or endpoint is missing/too long");
   }
   const char *provider_url = motiris_base_url(agent);
-  if (!dedicated_key && key && *key && (!provider_url || !*provider_url)) {
+  int inherited_key = !dedicated_key && key && *key;
+  if (inherited_key && (!provider_url || !*provider_url)) {
     free(data_url);
     cJSON_Delete(args);
     return err_json("vision endpoint has a different origin; configure MOTIRIS_VISION_API_KEY");
   }
   int same_origin = 0;
-  const char *origin_url = provider_url && *provider_url ? provider_url : url;
+  const char *origin_url = inherited_key ? provider_url : url;
   if (vision_same_origin(origin_url, url, &same_origin)) {
     free(data_url);
     cJSON_Delete(args);
     return err_json("vision endpoint must be a valid HTTP(S) URL without userinfo");
   }
-  if (!dedicated_key && key && *key && !same_origin) {
+  if (inherited_key && !same_origin) {
     free(data_url);
     cJSON_Delete(args);
     return err_json("vision endpoint has a different origin; configure MOTIRIS_VISION_API_KEY");

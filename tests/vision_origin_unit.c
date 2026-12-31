@@ -51,6 +51,31 @@ static int null_base_integration(const char *url) {
     failures++;
   }
   free(result);
+
+  /* An unrelated malformed default provider must not block an independently
+   * configured vision endpoint, with either a dedicated key or no key. */
+  motiris_set_base_url(agent, "http://user:pass@example.test/v1");
+  setenv("MOTIRIS_VISION_API_KEY", "offline-test-key", 1);
+  result = vision_call("{\"path\":\"small.bin\",\"mime\":\"image/png\"}",
+                       agent);
+  if (!result || !strstr(result, "small image description")) {
+    fprintf(stderr, "malformed provider blocked dedicated vision key: %s\n",
+            result ? result : "NULL");
+    failures++;
+  }
+  free(result);
+
+  motiris_set_api_key(agent, NULL);
+  unsetenv("MOTIRIS_API_KEY");
+  unsetenv("MOTIRIS_VISION_API_KEY");
+  result = vision_call("{\"path\":\"small.bin\",\"mime\":\"image/png\"}",
+                       agent);
+  if (!result || !strstr(result, "small image description")) {
+    fprintf(stderr, "malformed provider blocked keyless vision: %s\n",
+            result ? result : "NULL");
+    failures++;
+  }
+  free(result);
   motiris_free(agent);
   return failures != 0;
 }
