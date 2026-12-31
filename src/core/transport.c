@@ -24,6 +24,9 @@
 #include <poll.h>
 #include <errno.h>
 #include <signal.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <time.h>
 #endif
 
 typedef struct {
@@ -577,50 +580,275 @@ static char *libcurl_send_stream(const char *url, const char *auth,
 }
 
 /* ---------------- curl child backend ---------------- */
-static const char *find_curl(void) {
+/* Resolve PATH before fork so the child can use plain execve. */
+static char *find_curl(void) {
   const char *c = getenv("MOTIRIS_CURL");
-  return (c && *c) ? c : "curl";
-}
-
-static char *read_all(int fd, pid_t pid, CancelCtx *cancel, int *cancelled,
-                      size_t limit, int *failed) {
-  Buf out = { .limit = limit };
-  char chunk[4096];
+  const char *curl = (c && *c) ? c : "curl";
+  if (strchr(curl, '/')) return strdup(curl);
+  const char *path = getenv("PATH");
+  if (!path) path = "/usr/local/bin:/usr/bin:/bin";
+  size_t curl_len = strlen(curl);
+  const char *dir = path;
   for (;;) {
-    if (!*cancelled && cancel_requested(cancel)) {
-      *cancelled = 1;
-      kill(pid, SIGKILL);  /* bounded cancellation; waitpid below reaps it */
+    const char *colon = strchr(dir, ':');
+    size_t dir_len = colon ? (size_t)(colon - dir) : strlen(dir);
+    size_t length = (dir_len ? dir_len : 1) + curl_len + 2;
+    char *candidate = malloc(length);
+    if (!candidate) return NULL;
+    char *p = candidate;
+    if (dir_len) {
+      memcpy(p, dir, dir_len);
+      p += dir_len;
+    } else {
+      *p++ = '.';
     }
-    struct pollfd pfd = { .fd = fd, .events = POLLIN | POLLHUP };
-    int ready = poll(&pfd, 1, 100);
-    if (ready < 0 && errno == EINTR) continue;
-    if (ready < 0) break;
-    if (!ready) continue;
-    ssize_t n = read(fd, chunk, sizeof chunk);
-    if (n > 0) {
-      if (buf_append(&out, chunk, (size_t)n)) {
-        kill(pid, SIGKILL);
-        break;
-      }
-      continue;
-    }
-    if (!n) break;
-    if (errno != EINTR) break;
+    *p++ = '/';
+    memcpy(p, curl, curl_len + 1);
+    if (!access(candidate, X_OK)) return candidate;
+    free(candidate);
+    if (!colon) break;
+    dir = colon + 1;
   }
-  if (!out.failed && buf_append(&out, "", 0)) kill(pid, SIGKILL);
-  *failed = out.failed;
-  return out.data;
+  return NULL;
 }
 
-static int write_all(int fd, const char *s) {
-  size_t len = strlen(s), off = 0;
-  while (off < len) {
-    ssize_t n = write(fd, s + off, len - off);
-    if (n < 0 && errno == EINTR) continue;
-    if (n <= 0) return -1;
-    off += (size_t)n;
+static int bytes_contain(const char *text, size_t length,
+                         const char *needle, size_t needle_length) {
+  if (needle_length > length) return 0;
+  for (size_t i = 0; i <= length - needle_length; i++) {
+    if (!memcmp(text + i, needle, needle_length)) return 1;
   }
   return 0;
+}
+
+/* Inspect only the bounded prefix which Linux can use for a script interpreter.
+ * Native binaries need no further parsing; every inspection error fails closed. */
+static int curl_shebang_exposes_secret_at(const char *path, const char *secret,
+                                          int allow_env_wrapper) {
+  char line[256];
+  size_t length = 0;
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return -1;
+  while (length < sizeof line) {
+    ssize_t n = read(fd, line + length, sizeof line - length);
+    if (n > 0) {
+      size_t offset = length;
+      length += (size_t)n;
+      if (memchr(line + offset, '\n', (size_t)n)) break;
+    } else if (!n) {
+      break;
+    } else if (errno != EINTR) {
+      close(fd);
+      return -1;
+    }
+  }
+  close(fd);
+  if (length < 2 || line[0] != '#' || line[1] != '!') return 0;
+
+  size_t end = length;
+  for (size_t i = 2; i < length; i++) {
+    if (line[i] == '\n') { end = i; break; }
+  }
+  size_t pos = 2;
+  while (pos < end && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+  size_t interpreter = pos;
+  while (pos < end && line[pos] != ' ' && line[pos] != '\t') pos++;
+  if (pos == interpreter) return -1;
+  size_t interpreter_length = pos - interpreter;
+  if (memchr(line + interpreter, '\0', interpreter_length)) return -1;
+  char interpreter_path[sizeof line];
+  memcpy(interpreter_path, line + interpreter, interpreter_length);
+  interpreter_path[interpreter_length] = '\0';
+  size_t secret_length = strlen(secret);
+  if (bytes_contain(line + interpreter, interpreter_length,
+                    secret, secret_length)) return 1;
+  while (pos < end && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+  if (bytes_contain(line + pos, end - pos, secret, secret_length)) return 1;
+
+  /* Linux recursively expands script interpreters. Reject that ambiguous chain
+   * rather than allowing a deeper shebang to inject the credential into argv.
+   * CentOS implements /usr/bin/env as a coreutils shebang wrapper: inspect only
+   * that standard wrapper instead of mistaking env itself for a nested helper. */
+  int interpreter_fd = open(interpreter_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (interpreter_fd < 0) return -1;
+  char magic[2];
+  size_t magic_length = 0;
+  while (magic_length < sizeof magic) {
+    ssize_t n = read(interpreter_fd, magic + magic_length,
+                     sizeof magic - magic_length);
+    if (n > 0) magic_length += (size_t)n;
+    else if (!n) break;
+    else if (errno != EINTR) {
+      close(interpreter_fd);
+      return -1;
+    }
+  }
+  close(interpreter_fd);
+  if (magic_length < sizeof magic) return -1;
+  if (magic[0] != '#' || magic[1] != '!') return 0;
+  if (!allow_env_wrapper || strcmp(interpreter_path, "/usr/bin/env")) return 1;
+  return curl_shebang_exposes_secret_at(interpreter_path, secret, 0);
+}
+
+static int curl_shebang_exposes_secret(const char *path, const char *secret) {
+  return curl_shebang_exposes_secret_at(path, secret, 1);
+}
+
+extern char **environ;
+
+/* Build before fork: no allocation or environment mutation in the child.
+ * Provider API-key variables are excluded by name for every request, including
+ * keyless requests and CLI overrides. Every non-empty selected secret is also
+ * scrubbed wherever embedded, even when this removes functional variables. */
+static char **curl_child_env(const char *auth) {
+  static const char prefix[] = "Authorization: Bearer ";
+  const char *secret = auth && !strncmp(auth, prefix, sizeof prefix - 1)
+      ? auth + sizeof prefix - 1 : NULL;
+  size_t secret_len = secret ? strlen(secret) : 0;
+  size_t count = 0;
+  while (environ[count]) count++;
+  char **child = malloc((count + 1) * sizeof *child);
+  if (!child) return NULL;
+  size_t kept = 0;
+  for (size_t i = 0; i < count; i++) {
+    const char *equals = strchr(environ[i], '=');
+    size_t name_len = equals ? (size_t)(equals - environ[i]) : 0;
+    int api_key_name = (name_len == 3 && !memcmp(environ[i], "KEY", 3)) ||
+        (name_len >= 4 && !memcmp(equals - 4, "_KEY", 4));
+    if (api_key_name || (secret_len && equals &&
+        strstr(equals + 1, secret) != NULL))
+      continue;
+    child[kept++] = environ[i];
+  }
+  child[kept] = NULL;
+  return child;
+}
+
+static int64_t monotonic_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts)) return -1;
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int set_nonblocking(int fd) {
+  int flags = fcntl(fd, F_GETFL, 0);
+  return flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ? -1 : 0;
+}
+
+/* Drive both request directions together. failed: 1/2 are Buf failures,
+ * 3 is local I/O/setup failure and 4 is the total spawn deadline. */
+static char *spawn_io(pid_t pid, int infd, int cfgfd, int outfd,
+                      const char *body, const char *config, CancelCtx *cancel,
+                      size_t limit, int *cancelled, int *failed,
+                      int *write_failed, int *wait_status) {
+  Buf out = { .limit = limit };
+  size_t in_off = 0, cfg_off = 0;
+  size_t in_len = strlen(body), cfg_len = config ? strlen(config) : 0;
+  int st = 0, waited = 0, io_failed = 0;
+  int64_t deadline = monotonic_ms();
+  if (deadline < 0) io_failed = 3;
+  else deadline += 120000;
+
+  /* Block SIGPIPE only on this thread. Consume a signal newly generated by our
+   * writes before restoring the caller's mask; never change process handlers. */
+  sigset_t sigpipe, oldmask, pending;
+  sigemptyset(&sigpipe);
+  sigaddset(&sigpipe, SIGPIPE);
+  int mask_active = pthread_sigmask(SIG_BLOCK, &sigpipe, &oldmask) == 0;
+  int was_pending = 0;
+  if (!mask_active) io_failed = 3;
+  else if (!sigpending(&pending)) was_pending = sigismember(&pending, SIGPIPE);
+
+  if (!io_failed && (set_nonblocking(infd) || set_nonblocking(outfd) ||
+                     (cfgfd >= 0 && set_nonblocking(cfgfd))))
+    io_failed = 3;
+  if (!in_len) { close(infd); infd = -1; }
+  if (cfgfd >= 0 && !cfg_len) { close(cfgfd); cfgfd = -1; }
+
+  while (!io_failed) {
+    if (cancel_requested(cancel)) { *cancelled = 1; break; }
+    int64_t now = monotonic_ms();
+    if (now < 0) { io_failed = 3; break; }
+    if (now >= deadline) { io_failed = 4; break; }
+    if (out.failed) { io_failed = out.failed; break; }
+
+    if (!waited) {
+      pid_t wp = waitpid(pid, &st, WNOHANG);
+      if (wp == pid) waited = 1;
+      else if (wp < 0 && errno != EINTR) { io_failed = 3; break; }
+    }
+    if (infd < 0 && cfgfd < 0 && outfd < 0 && waited) break;
+
+    struct pollfd pfd[3] = {
+      { .fd = outfd, .events = POLLIN },
+      { .fd = infd, .events = POLLOUT },
+      { .fd = cfgfd, .events = POLLOUT },
+    };
+    int64_t remaining = deadline - now;
+    int timeout = remaining < 100 ? (int)remaining : 100;
+    int ready = poll(pfd, 3, timeout);
+    if (ready < 0 && errno == EINTR) continue;
+    if (ready < 0) { io_failed = 3; break; }
+    if (!ready) continue;
+
+    if (outfd >= 0 && pfd[0].revents) {
+      char chunk[4096];
+      ssize_t n = read(outfd, chunk, sizeof chunk);
+      if (n > 0) (void)buf_append(&out, chunk, (size_t)n);
+      else if (!n) { close(outfd); outfd = -1; }
+      else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
+        io_failed = 3;
+    }
+    if (infd >= 0 && pfd[1].revents) {
+      ssize_t n = write(infd, body + in_off, in_len - in_off);
+      if (n > 0) {
+        in_off += (size_t)n;
+        if (in_off == in_len) { close(infd); infd = -1; }
+      } else if (n < 0 && errno != EINTR && errno != EAGAIN &&
+                 errno != EWOULDBLOCK) {
+        *write_failed = 1;
+        break;
+      } else if (!n) {
+        *write_failed = 1;
+        break;
+      }
+    }
+    if (cfgfd >= 0 && pfd[2].revents) {
+      ssize_t n = write(cfgfd, config + cfg_off, cfg_len - cfg_off);
+      if (n > 0) {
+        cfg_off += (size_t)n;
+        if (cfg_off == cfg_len) { close(cfgfd); cfgfd = -1; }
+      } else if (n < 0 && errno != EINTR && errno != EAGAIN &&
+                 errno != EWOULDBLOCK) {
+        *write_failed = 1;
+        break;
+      } else if (!n) {
+        *write_failed = 1;
+        break;
+      }
+    }
+  }
+
+  if (infd >= 0) close(infd);
+  if (cfgfd >= 0) close(cfgfd);
+  if (outfd >= 0) close(outfd);
+  if (!waited && (io_failed || *cancelled || *write_failed)) kill(pid, SIGKILL);
+  while (!waited) {
+    if (waitpid(pid, &st, 0) == pid) waited = 1;
+    else if (errno != EINTR) { io_failed = 3; break; }
+  }
+  if (!out.failed && buf_append(&out, "", 0)) io_failed = out.failed;
+  *failed = io_failed;
+  *wait_status = st;
+
+  if (mask_active) {
+    if (!was_pending && !sigpending(&pending) && sigismember(&pending, SIGPIPE)) {
+      struct timespec zero = { 0, 0 };
+      while (sigtimedwait(&sigpipe, NULL, &zero) < 0 && errno == EINTR) {}
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &oldmask, NULL);
+  }
+  return out.data;
 }
 
 static char *last_substring(char *text, const char *needle) {
@@ -654,75 +882,202 @@ static char *spawn_curl(const char *url, const char *auth,
     if (err) *err = strdup("cancelled");
     return NULL;
   }
-  int inpipe[2], outpipe[2];
-  if (pipe(inpipe)) {
+  int inpipe[2], outpipe[2], cfgpipe[2] = { -1, -1 };
+  char *config = NULL;
+  int no_config_fd = access("/dev/fd", F_OK);
+  /* curl's config language is line oriented: reject injection rather than
+   * attempting to quote untrusted line breaks. */
+  if (auth && (strchr(auth, '\n') || strchr(auth, '\r') || no_config_fd)) {
+    if (err) *err = strdup("authenticated spawn-curl is unsupported");
+    return NULL;
+  }
+  if (strchr(url, '\n') || strchr(url, '\r') || no_config_fd) {
+    if (err) *err = strdup("spawn-curl URL is unsupported");
+    return NULL;
+  }
+  static const char before_url[] =
+      "silent\n"
+      "show-error\n"
+      "location\n"
+      "max-time = \"120\"\n"
+      "request = \"POST\"\n";
+  static const char before_auth[] =
+      "header = \"Content-Type: application/json\"\n"
+      "header = \"Accept: application/json\"\n";
+  static const char after_auth[] =
+      "data-binary = \"@-\"\n"
+      "write-out = \"\\n__MOTIRIS_HTTP_STATUS__:%{http_code}\"\n";
+  size_t length = sizeof before_url + strlen(url) * 2 + sizeof "url = \"\"\n" +
+      sizeof before_auth + sizeof after_auth;
+  if (auth) length += strlen(auth) * 2 + sizeof "header = \"\"\n";
+  config = malloc(length);
+  if (!config || pipe2(cfgpipe, O_CLOEXEC)) {
+    free(config);
+    if (err) *err = strdup("curl config pipe setup failed");
+    return NULL;
+  }
+  int cfg_read = fcntl(cfgpipe[0], F_DUPFD_CLOEXEC, 3);
+  if (cfg_read < 0) {
+    close(cfgpipe[0]); close(cfgpipe[1]);
+    free(config);
+    if (err) *err = strdup("curl config pipe setup failed");
+    return NULL;
+  }
+  close(cfgpipe[0]);
+  cfgpipe[0] = cfg_read;
+  char *p = config;
+  memcpy(p, before_url, sizeof before_url - 1);
+  p += sizeof before_url - 1;
+  p += sprintf(p, "url = \"");
+  for (const char *s = url; *s; s++) {
+    if (*s == '\\' || *s == '"') *p++ = '\\';
+    *p++ = *s;
+  }
+  p += sprintf(p, "\"\n");
+  memcpy(p, before_auth, sizeof before_auth - 1);
+  p += sizeof before_auth - 1;
+  if (auth) {
+    p += sprintf(p, "header = \"");
+    for (const char *s = auth; *s; s++) {
+      if (*s == '\\' || *s == '"') *p++ = '\\';
+      *p++ = *s;
+    }
+    p += sprintf(p, "\"\n");
+  }
+  memcpy(p, after_auth, sizeof after_auth);
+  if (pipe2(inpipe, O_CLOEXEC)) {
+    if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
+    free(config);
     if (err) *err = strdup("curl pipe setup failed");
     return NULL;
   }
-  if (pipe(outpipe)) {
+  if (pipe2(outpipe, O_CLOEXEC)) {
     close(inpipe[0]); close(inpipe[1]);
+    if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
+    free(config);
     if (err) *err = strdup("curl pipe setup failed");
     return NULL;
+  }
+
+  char **child_env = curl_child_env(auth);
+  if (!child_env) {
+    close(inpipe[0]); close(inpipe[1]);
+    close(outpipe[0]); close(outpipe[1]);
+    if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
+    free(config);
+    if (err) *err = strdup("curl environment setup failed");
+    return NULL;
+  }
+
+  char *curl = find_curl();
+  if (!curl) {
+    close(inpipe[0]); close(inpipe[1]);
+    close(outpipe[0]); close(outpipe[1]);
+    if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
+    free(child_env);
+    free(config);
+    if (err) *err = strdup("curl executable setup failed");
+    return NULL;
+  }
+
+  /* Everything except descriptor setup and execve is prepared before fork.
+   * Only fixed, non-credential arguments remain visible in the child's argv. */
+  char config_path[64];
+  snprintf(config_path, sizeof config_path, "/dev/fd/%d", cfgpipe[0]);
+  char *argv[4];
+  int ai = 0;
+  argv[ai++] = "curl";
+  argv[ai++] = "--config"; argv[ai++] = config_path;
+  argv[ai] = NULL;
+
+  static const char auth_prefix[] = "Authorization: Bearer ";
+  const char *secret = auth && !strncmp(auth, auth_prefix, sizeof auth_prefix - 1)
+      ? auth + sizeof auth_prefix - 1 : NULL;
+  if (secret && *secret) {
+    /* Kernel shebang expansion inserts the interpreter and optional argument. */
+    int exposed = strstr(curl, secret) != NULL;
+    for (int i = 0; argv[i] && !exposed; i++) {
+      if (strstr(argv[i], secret)) exposed = 1;
+    }
+    if (!exposed && curl_shebang_exposes_secret(curl, secret)) exposed = 1;
+    if (exposed) {
+      close(inpipe[0]); close(inpipe[1]);
+      close(outpipe[0]); close(outpipe[1]);
+      close(cfgpipe[0]); close(cfgpipe[1]);
+      free(curl);
+      free(child_env);
+      free(config);
+      if (err) *err = strdup("curl arguments would expose the selected credential");
+      return NULL;
+    }
   }
 
   pid_t pid = fork();
   if (pid < 0) {
     close(inpipe[0]); close(inpipe[1]);
     close(outpipe[0]); close(outpipe[1]);
+    if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
+    free(curl);
+    free(child_env);
+    free(config);
     if (err) *err = strdup("curl fork failed");
     return NULL;
   }
 
-  if (pid == 0) { /* child */
-    dup2(inpipe[0], 0);
-    dup2(outpipe[1], 1);
-    close(inpipe[0]); close(inpipe[1]);
-    close(outpipe[0]); close(outpipe[1]);
-    /* build argv dynamically: no -H auth header when there is no key */
-    const char *curl = find_curl();
-    char *argv[24];
-    int ai = 0;
-    argv[ai++] = (char *)curl;
-    argv[ai++] = "-sS"; argv[ai++] = "-L";
-    argv[ai++] = "--max-time"; argv[ai++] = "120";
-    argv[ai++] = "-X"; argv[ai++] = "POST"; argv[ai++] = (char *)url;
-    argv[ai++] = "-H"; argv[ai++] = "Content-Type: application/json";
-    argv[ai++] = "-H"; argv[ai++] = "Accept: application/json";
-    if (auth) { argv[ai++] = "-H"; argv[ai++] = (char *)auth; }
-    argv[ai++] = "--data-binary"; argv[ai++] = "@-";
-    argv[ai++] = "--write-out";
-    argv[ai++] = "\n__MOTIRIS_HTTP_STATUS__:%{http_code}";
-    argv[ai] = NULL;
-    execvp(curl, argv);
+  if (pid == 0) { /* child: async-signal-safe operations only */
+    if (dup2(inpipe[0], 0) < 0 || dup2(outpipe[1], 1) < 0) _exit(127);
+    /* A low pipe fd may now be the redirected stdin or stdout. */
+    if (inpipe[0] > 1) close(inpipe[0]);
+    if (inpipe[1] > 1) close(inpipe[1]);
+    if (outpipe[0] > 1) close(outpipe[0]);
+    if (outpipe[1] > 1) close(outpipe[1]);
+    if (cfgpipe[1] > 1) close(cfgpipe[1]);
+    /* dup2 clears CLOEXEC unless source and destination are already equal. */
+    for (int fd = 0; fd <= 1; fd++) {
+      int flags = fcntl(fd, F_GETFD, 0);
+      if (flags < 0 || fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) < 0) _exit(127);
+    }
+    if (cfgpipe[0] >= 0) {
+      int flags = fcntl(cfgpipe[0], F_GETFD, 0);
+      if (flags < 0 || fcntl(cfgpipe[0], F_SETFD, flags & ~FD_CLOEXEC) < 0)
+        _exit(127);
+    }
+    /* The authenticated header is read from a dedicated inherited fd. */
+    execve(curl, argv, child_env);
     _exit(127);
   }
 
+  free(curl);
+  free(child_env);
   close(inpipe[0]);
   close(outpipe[1]);
-  int wr = write_all(inpipe[1], body);
-  close(inpipe[1]);
-
-  int cancelled = 0;
-  int read_failed = 0;
+  int cfg_write = -1;
+  if (cfgpipe[0] >= 0) {
+    close(cfgpipe[0]);
+    cfg_write = cfgpipe[1];
+  }
+  int cancelled = 0, read_failed = 0, wr = 0, st = 0;
   size_t body_limit = response_limit();
   /* The write-out trailer is transport metadata, not provider body bytes. */
-  char *out = read_all(outpipe[0], pid, &cancel, &cancelled,
-                       body_limit + 64, &read_failed);
-  close(outpipe[0]);
-
-  int st = 0;
-  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  char *out = spawn_io(pid, inpipe[1], cfg_write, outpipe[0], body, config,
+                       &cancel, body_limit + 64, &cancelled, &read_failed,
+                       &wr, &st);
+  free(config);
   if (cancelled || cancel_requested(&cancel)) {
     if (err) *err = strdup("cancelled");
     free(out);
     return NULL;
   }
   if (read_failed) {
-    if (err) *err = strdup(buffer_error(read_failed));
+    if (err) {
+      if (read_failed == 4) *err = strdup("curl timed out");
+      else if (read_failed == 3) *err = strdup("curl I/O failed");
+      else *err = strdup(buffer_error(read_failed));
+    }
     free(out);
     return NULL;
   }
-  if (wr < 0) {
+  if (wr) {
     if (err) *err = strdup("curl request write failed");
     free(out);
     return NULL;
@@ -732,8 +1087,11 @@ static char *spawn_curl(const char *url, const char *auth,
   if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
     if (err) {
       char *m = malloc(64);
-      if (m) snprintf(m, 64, "curl exited %d",
-                      WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+      if (m && WIFSIGNALED(st))
+        snprintf(m, 64, "curl terminated by signal %d", WTERMSIG(st));
+      else if (m)
+        snprintf(m, 64, "curl exited %d",
+                 WIFEXITED(st) ? WEXITSTATUS(st) : -1);
       *err = m;
     }
     if (error_body && out && *out) {

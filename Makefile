@@ -120,6 +120,9 @@ test-shell: motiris
 test-provider-retry: motiris
 	python3 tests/provider_retry.py
 
+test-spawn-curl-security: motiris
+	python3 -u tests/spawn_curl_security.py
+
 test-browser-subagent: motiris
 	python3 tests/browser_subagent.py
 
@@ -237,6 +240,6 @@ clean:
 install: motiris
 	install -m 0755 motiris $(PREFIX)/bin/motiris
 
-.PHONY: test test-shell test-browser-subagent test-filetools test-memory \
-	test-webtools-parser test-vision test-tts test-core-nofs test-nofs \
-	test-persistence test-docker clean install plugins
+.PHONY: test test-shell test-browser-subagent test-spawn-curl-security \
+	test-filetools test-memory test-webtools-parser test-vision test-tts \
+	test-core-nofs test-nofs test-persistence test-docker clean install plugins
