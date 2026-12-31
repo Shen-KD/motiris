@@ -303,6 +303,162 @@ static int setter_alias_tests(void) {
   return bad;
 }
 
+#define JSON_HOOK_MAGIC ((size_t)0x4d4f54494a534f4e)
+
+typedef struct {
+  size_t magic;
+  size_t size;
+} JsonHookHeader;
+
+static size_t json_hook_live;
+static int json_hook_oom;
+static void *json_hook_last_allocation;
+static size_t json_hook_last_allocation_frees;
+
+#ifdef MOTIRIS_TEST_MALLOC_WRAP
+void *__real_malloc(size_t size);
+static int json_libc_oom;
+void *__wrap_malloc(size_t size) {
+  if (json_libc_oom) return NULL;
+  return __real_malloc(size);
+}
+#define json_hook_libc_malloc __real_malloc
+#else
+#define json_hook_libc_malloc malloc
+#endif
+
+static void *json_hook_malloc(size_t size) {
+  if (json_hook_oom || size > (size_t)-1 - sizeof(JsonHookHeader)) return NULL;
+  JsonHookHeader *header = json_hook_libc_malloc(sizeof *header + size);
+  if (!header) return NULL;
+  header->magic = JSON_HOOK_MAGIC;
+  header->size = size;
+  json_hook_live++;
+  json_hook_last_allocation = header + 1;
+  return header + 1;
+}
+
+static void json_hook_free(void *ptr) {
+  if (!ptr) return;
+  JsonHookHeader *header = (JsonHookHeader *)ptr - 1;
+  if (!json_hook_live || header->magic != JSON_HOOK_MAGIC) {
+    fputs("core-nofs: invalid cJSON hook free\n", stderr);
+    abort();
+  }
+  header->magic = 0;
+  json_hook_live--;
+  if (ptr == json_hook_last_allocation) json_hook_last_allocation_frees++;
+  free(header);
+}
+
+static int json_print_malloc_test(void) {
+  cJSON *item = NULL;
+  char *printed = NULL;
+  size_t live_before;
+  int ok = 0;
+
+  if (motiris_json_print_malloc(NULL)) {
+    fputs("core-nofs hooks: NULL JSON input did not return NULL\n", stderr);
+    return 1;
+  }
+  item = cJSON_CreateString("allocator");
+  if (!item) goto out;
+  printed = motiris_json_print_malloc(item);
+  if (!printed || strcmp(printed, "\"allocator\"")) {
+    fputs("core-nofs hooks: helper success/copy failed\n", stderr);
+    goto out;
+  }
+  free(printed);
+  printed = NULL;
+
+  live_before = json_hook_live;
+  json_hook_oom = 1;
+  printed = motiris_json_print_malloc(item);
+  json_hook_oom = 0;
+  if (printed || json_hook_live != live_before) {
+    fputs("core-nofs hooks: print OOM returned memory or leaked\n", stderr);
+    goto out;
+  }
+
+#ifdef MOTIRIS_TEST_MALLOC_WRAP
+  live_before = json_hook_live;
+  json_hook_last_allocation = NULL;
+  json_hook_last_allocation_frees = 0;
+  json_libc_oom = 1;
+  printed = motiris_json_print_malloc(item);
+  json_libc_oom = 0;
+  if (printed || json_hook_live != live_before ||
+      !json_hook_last_allocation || json_hook_last_allocation_frees != 1) {
+    fputs("core-nofs hooks: copy OOM did not free raw exactly once\n", stderr);
+    goto out;
+  }
+#endif
+  ok = 1;
+
+out:
+  json_hook_oom = 0;
+#ifdef MOTIRIS_TEST_MALLOC_WRAP
+  json_libc_oom = 0;
+#endif
+  free(printed);
+  cJSON_Delete(item);
+  return ok ? 0 : 1;
+}
+
+/* cJSON print buffers belong to its process-global hooks, while public core
+ * results remain libc malloc buffers. No registered shell intentionally sends
+ * the echo tool call through string_result as an unknown-tool error. */
+static int json_nonlibc_hooks_test(void) {
+  cJSON_Hooks hooks = { json_hook_malloc, json_hook_free };
+  MotirisAgent *a = NULL, *b = NULL;
+  char *snapshot = NULL, *raw = NULL;
+  size_t snapshot_len = 0, loaded = 0;
+  const char *error = NULL;
+  int ok = 0;
+
+  json_hook_live = 0;
+  cJSON_InitHooks(&hooks);
+  if (json_print_malloc_test()) goto out;
+  a = motiris_new();
+  b = motiris_new();
+  if (!a || !b) goto out;
+  motiris_set_transport(a, "echo");
+  motiris_add_user(a, "non-libc cJSON hooks");
+  if (motiris_run(a) != MOTIRIS_RUN_OK ||
+      !tool_message_contains(a, "unknown tool")) {
+    fprintf(stderr, "core-nofs hooks: echo/string_result failed: %s\n",
+            motiris_last_error(a));
+    goto out;
+  }
+  raw = cJSON_PrintUnformatted(motiris_messages(a));
+  if (!raw) goto out;
+  cJSON_free(raw);
+  raw = NULL;
+  if (motiris_session_export(a, "hooked-session", &snapshot, &snapshot_len,
+                             &error) ||
+      !snapshot || snapshot_len == 0 ||
+      motiris_session_import(b, snapshot, snapshot_len, "hooked-session",
+                             &loaded, &error) || loaded != 4) {
+    fprintf(stderr, "core-nofs hooks: snapshot round trip failed: %s\n",
+            error ? error : "invalid result");
+    goto out;
+  }
+  ok = 1;
+
+out:
+  free(snapshot);       /* public session export remains libc-owned */
+  cJSON_free(raw);      /* local cJSON print remains hook-owned */
+  motiris_free(b);
+  motiris_free(a);
+  if (json_hook_live) {
+    fprintf(stderr, "core-nofs hooks: %zu cJSON allocations leaked\n",
+            json_hook_live);
+    ok = 0;
+  }
+  cJSON_InitHooks(NULL);
+  return ok ? 0 : 1;
+}
+
 int main(void) {
   MotirisAgent *a = motiris_new();
   if (!a) return 1;
@@ -518,7 +674,7 @@ int main(void) {
       char *printed = cJSON_PrintUnformatted(m);
       if (!printed) goto import_fail;
       newest_bytes += strlen(printed);
-      free(printed);
+      cJSON_free(printed);
     }
 
     partial = motiris_new();
@@ -687,13 +843,13 @@ int main(void) {
     if (motiris_run(e) != MOTIRIS_RUN_CANCELLED) {
       fprintf(stderr, "core-nofs: journal item-cap run was not cancelled: %s\n",
               motiris_last_error(e));
-      free(entry_json);
+      cJSON_free(entry_json);
       motiris_free(e); motiris_free(a); return 1;
     }
     char *after_json = cJSON_PrintUnformatted(motiris_messages(e));
     int restored = after_json && !strcmp(after_json, entry_json);
-    free(after_json);
-    free(entry_json);
+    cJSON_free(after_json);
+    cJSON_free(entry_json);
     if (!restored) {
       fprintf(stderr, "core-nofs: cancelled run lost evicted entry turns\n");
       motiris_free(e); motiris_free(a); return 1;
@@ -753,7 +909,7 @@ int main(void) {
         motiris_free(f); motiris_free(a); return 1;
       }
       old_bytes += strlen(record);
-      free(record);
+      cJSON_free(record);
     }
     motiris_add_user(f, "byte interrupted turn");
     cJSON *f_last = motiris_messages(f)->child->prev;
@@ -763,7 +919,7 @@ int main(void) {
       motiris_free(f); motiris_free(a); return 1;
     }
     size_t user_bytes = strlen(user_record);
-    free(user_record);
+    cJSON_free(user_record);
     if (motiris_set_history_limits(f, 256, old_bytes + user_bytes)) {
       fprintf(stderr, "core-nofs: journal byte-cap bounds failed\n");
       motiris_free(f); motiris_free(a); return 1;
@@ -779,13 +935,13 @@ int main(void) {
     if (motiris_run(f) != MOTIRIS_RUN_CANCELLED) {
       fprintf(stderr, "core-nofs: journal byte-cap run was not cancelled: %s\n",
               motiris_last_error(f));
-      free(byte_entry);
+      cJSON_free(byte_entry);
       motiris_free(f); motiris_free(a); return 1;
     }
     char *byte_after = cJSON_PrintUnformatted(motiris_messages(f));
     restored = byte_after && !strcmp(byte_after, byte_entry);
-    free(byte_after);
-    free(byte_entry);
+    cJSON_free(byte_after);
+    cJSON_free(byte_entry);
     if (!restored) {
       fprintf(stderr, "core-nofs: byte-cap cancel lost evicted entry turns\n");
       motiris_free(f); motiris_free(a); return 1;
@@ -870,13 +1026,13 @@ int main(void) {
     if (motiris_run(g) != MOTIRIS_RUN_CANCELLED) {
       fprintf(stderr, "core-nofs: journal multi run was not cancelled: %s\n",
               motiris_last_error(g));
-      free(multi_entry);
+      cJSON_free(multi_entry);
       motiris_free(g); motiris_free(a); return 1;
     }
     char *multi_after = cJSON_PrintUnformatted(motiris_messages(g));
     restored = multi_after && !strcmp(multi_after, multi_entry);
-    free(multi_after);
-    free(multi_entry);
+    cJSON_free(multi_after);
+    cJSON_free(multi_entry);
     if (!restored) {
       fprintf(stderr, "core-nofs: multi cancel lost evicted entry turns\n");
       motiris_free(g); motiris_free(a); return 1;
@@ -923,10 +1079,10 @@ int main(void) {
 
   motiris_free(a);
   if (runtime_control_tests() || approval_core_tests() ||
-      setter_alias_tests())
+      setter_alias_tests() || json_nonlibc_hooks_test())
     return 1;
   puts("core-nofs: strict C11 echo, approval, cancellation, retention, "
-       "snapshots and setter aliasing passed");
+       "snapshots, setter aliasing and JSON allocators passed");
   return 0;
 
 fail:
