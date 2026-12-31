@@ -166,36 +166,45 @@ static int utf8ByteLen(char c) {
     return 1; /* Fallback for invalid encoding, treat as single byte. */
 }
 
-/* Decode a UTF-8 sequence starting at 's' into a Unicode codepoint.
- * Returns the codepoint value. Assumes valid UTF-8 encoding. */
-static uint32_t utf8DecodeChar(const char *s, size_t *len) {
-    unsigned char *p = (unsigned char *)s;
+/* Decode at most 'remaining' bytes as one UTF-8 codepoint. Invalid or
+ * truncated sequences consume exactly one byte, so callers always make
+ * progress without reading beyond the supplied buffer. */
+static uint32_t utf8DecodeChar(const char *s, size_t remaining, size_t *len) {
+    const unsigned char *p = (const unsigned char *)s;
+    size_t need;
     uint32_t cp;
+    size_t i;
 
-    if ((*p & 0x80) == 0) {
-        *len = 1;
-        return *p;
-    } else if ((*p & 0xE0) == 0xC0) {
-        *len = 2;
-        cp = (*p & 0x1F) << 6;
-        cp |= (p[1] & 0x3F);
-        return cp;
-    } else if ((*p & 0xF0) == 0xE0) {
-        *len = 3;
-        cp = (*p & 0x0F) << 12;
-        cp |= (p[1] & 0x3F) << 6;
-        cp |= (p[2] & 0x3F);
-        return cp;
-    } else if ((*p & 0xF8) == 0xF0) {
-        *len = 4;
-        cp = (*p & 0x07) << 18;
-        cp |= (p[1] & 0x3F) << 12;
-        cp |= (p[2] & 0x3F) << 6;
-        cp |= (p[3] & 0x3F);
-        return cp;
+    if (remaining == 0) {
+        *len = 0;
+        return 0;
     }
     *len = 1;
-    return *p; /* Fallback for invalid sequences. */
+    if ((p[0] & 0x80) == 0) return p[0];
+    if ((p[0] & 0xE0) == 0xC0) {
+        need = 2;
+        cp = p[0] & 0x1F;
+    } else if ((p[0] & 0xF0) == 0xE0) {
+        need = 3;
+        cp = p[0] & 0x0F;
+    } else if ((p[0] & 0xF8) == 0xF0) {
+        need = 4;
+        cp = p[0] & 0x07;
+    } else {
+        return p[0];
+    }
+    if (remaining < need) return p[0];
+    for (i = 1; i < need; i++) {
+        if ((p[i] & 0xC0) != 0x80) return p[0];
+        cp = (cp << 6) | (p[i] & 0x3F);
+    }
+    if ((need == 2 && cp < 0x80) ||
+        (need == 3 && cp < 0x800) ||
+        (need == 4 && cp < 0x10000) ||
+        (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF)
+        return p[0];
+    *len = need;
+    return cp;
 }
 
 /* Check if codepoint is a variation selector (emoji style modifiers). */
@@ -245,9 +254,7 @@ static uint32_t utf8DecodePrev(const char *buf, size_t pos, size_t *cplen) {
     do {
         i--;
     } while (i > 0 && (pos - i) < 4 && ((unsigned char)buf[i] & 0xC0) == 0x80);
-    *cplen = pos - i;
-    size_t dummy;
-    return utf8DecodeChar(buf + i, &dummy);
+    return utf8DecodeChar(buf + i,pos - i,cplen);
 }
 
 /* Given a buffer and a position, return the byte length of the grapheme
@@ -320,7 +327,7 @@ static size_t utf8NextCharLen(const char *buf, size_t pos, size_t len) {
 
     /* Get the first codepoint. */
     size_t cplen;
-    uint32_t cp = utf8DecodeChar(buf + curpos, &cplen);
+    uint32_t cp = utf8DecodeChar(buf + curpos,len - curpos,&cplen);
     total += cplen;
     curpos += cplen;
 
@@ -329,14 +336,14 @@ static size_t utf8NextCharLen(const char *buf, size_t pos, size_t len) {
     /* Consume any extending characters that follow. */
     while (curpos < len) {
         size_t nextlen;
-        uint32_t nextcp = utf8DecodeChar(buf + curpos, &nextlen);
+        uint32_t nextcp = utf8DecodeChar(buf + curpos,len - curpos,&nextlen);
 
         if (isZWJ(nextcp) && curpos + nextlen < len) {
             /* ZWJ: include it and the following character. */
             total += nextlen;
             curpos += nextlen;
             /* Get the character after ZWJ. */
-            nextcp = utf8DecodeChar(buf + curpos, &nextlen);
+            nextcp = utf8DecodeChar(buf + curpos,len - curpos,&nextlen);
             total += nextlen;
             curpos += nextlen;
             continue;  /* Check for more extending after the joined char. */
@@ -447,7 +454,7 @@ static size_t utf8StrWidth(const char *s, size_t len) {
 
     while (i < len) {
         size_t clen;
-        uint32_t cp = utf8DecodeChar(s + i, &clen);
+        uint32_t cp = utf8DecodeChar(s + i,len - i,&clen);
 
         /* Skip ANSI CSI escape sequences entirely: they produce no
          * glyph, so they must not contribute to the display width.
@@ -483,7 +490,7 @@ static size_t utf8StrWidth(const char *s, size_t len) {
 static int utf8SingleCharWidth(const char *s, size_t len) {
     if (len == 0) return 0;
     size_t clen;
-    uint32_t cp = utf8DecodeChar(s, &clen);
+    uint32_t cp = utf8DecodeChar(s,len,&clen);
     return utf8CharWidth(cp);
 }
 
@@ -798,7 +805,7 @@ static void refreshLineWithCompletion(struct linenoiseState *ls, linenoiseComple
     }
 
     /* Free the completions table if needed. */
-    if (lc != &ctable) freeCompletions(&ctable);
+    if (lc == &ctable) freeCompletions(&ctable);
 }
 
 /* This is an helper function for linenoiseEdit*() and is called when the
@@ -2143,18 +2150,40 @@ static char *linenoiseEditEscape(struct linenoiseState *l) {
     }
 }
 
-/* Finish a UTF-8 character whose lead byte was seen in an earlier call.
- * utf8_len always describes initialized bytes; incomplete input is never
- * passed to linenoiseEditInsert(). */
-static char *linenoiseEditUTF8(struct linenoiseState *l) {
+static char *linenoiseEditKey(struct linenoiseState *l, char c);
+
+/* Consume only the lead byte of an invalid sequence. The remaining bytes are
+ * returned to linenoiseEditKey's fixed-size replay queue as raw input. */
+static char *linenoiseEditReplayInvalid(struct linenoiseState *l, size_t len,
+                                        char *replay, size_t *replay_len) {
+    char invalid = l->utf8_buf[0];
+    memcpy(replay,l->utf8_buf+1,len-1);
+    *replay_len = len-1;
+    l->utf8_len = l->utf8_need = 0;
+    if (linenoiseEditInsert(l,&invalid,1)) return NULL;
+    return linenoiseEditMore;
+}
+
+/* Finish a UTF-8 character whose lead byte was seen in an earlier call. No
+ * recursive key dispatch is needed: at most three raw bytes are replayed by
+ * the caller, including Enter on truncated terminal input. */
+static char *linenoiseEditUTF8(struct linenoiseState *l, char *replay,
+                               size_t *replay_len) {
+    *replay_len = 0;
     while (l->utf8_len < l->utf8_need) {
         int rc = linenoiseReadByte(l,l->utf8_buf+l->utf8_len);
         if (rc != 1) return rc == 0 ? linenoiseEditMore : NULL;
+        if (((unsigned char)l->utf8_buf[l->utf8_len] & 0xC0) != 0x80)
+            return linenoiseEditReplayInvalid(l,l->utf8_len+1,replay,replay_len);
         l->utf8_len++;
     }
 
     {
         size_t len = l->utf8_need;
+        size_t decoded_len;
+        utf8DecodeChar(l->utf8_buf,len,&decoded_len);
+        if (decoded_len != len)
+            return linenoiseEditReplayInvalid(l,len,replay,replay_len);
         l->utf8_len = l->utf8_need = 0;
         if (linenoiseEditInsert(l,l->utf8_buf,len)) return NULL;
     }
@@ -2194,11 +2223,26 @@ char *linenoiseEditFeed(struct linenoiseState *l) {
      * changes the mode in the middle of a sequence). */
     if (l->in_paste) return linenoiseEditPaste(l);
     if (l->escape_len) return linenoiseEditEscape(l);
-    if (l->utf8_len) return linenoiseEditUTF8(l);
+    if (l->utf8_len) return linenoiseEditKey(l,0);
 
     rc = linenoiseReadByte(l,&c);
     if (rc == 0) return linenoiseEditMore;
     if (rc < 0) return NULL;
+    return linenoiseEditKey(l,c);
+}
+
+static char *linenoiseEditKey(struct linenoiseState *l, char c) {
+    char replay[4];
+    size_t replay_len = 0;
+    size_t replay_pos = 0;
+
+    for (;;) {
+    if (l->utf8_len) {
+        char *result = linenoiseEditUTF8(l,replay,&replay_len);
+        if (result != linenoiseEditMore || replay_len == 0) return result;
+        replay_pos = 0;
+    }
+    if (replay_pos < replay_len) c = replay[replay_pos++];
 
     /* Only autocomplete when the callback is set. completeLine()
      * returns the character to be handled next, or zero when the
@@ -2303,7 +2347,7 @@ char *linenoiseEditFeed(struct linenoiseState *l) {
                 l->utf8_buf[0] = c;
                 l->utf8_len = 1;
                 l->utf8_need = utf8len;
-                return linenoiseEditUTF8(l);
+                continue;
             }
         }
         break;
@@ -2335,11 +2379,13 @@ char *linenoiseEditFeed(struct linenoiseState *l) {
         linenoiseEditDeletePrevWord(l);
         break;
     }
+    if (replay_pos < replay_len) continue;
     return linenoiseEditMore;
+    }
 }
 
-/* This is part of the multiplexed linenoise API. See linenoiseEditStart()
- * for more information. This function is called when linenoiseEditFeed()
+/* This is part of the multiplexed linenoise API. See the top
+ * comment on linenoiseEditStart() for more information. This function is called when linenoiseEditFeed()
  * returns something different than NULL. At this point the user input
  * is in the buffer, and we can restore the terminal in normal mode. */
 void linenoiseEditStop(struct linenoiseState *l) {
