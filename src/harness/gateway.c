@@ -270,7 +270,7 @@ static void send_json(int fd, int code, cJSON *body) {
       fprintf(stderr, "motiris gateway: response write failed: %s\n",
               strerror(errno));
   }
-  free(s);
+  cJSON_free(s);
 }
 
 static void send_err(int fd, int code, const char *msg) {
@@ -295,7 +295,7 @@ static void sse_write_failed(SseWriter *writer) {
 static void send_sse_event(SseWriter *writer, const char *event, cJSON *body) {
   char *json = cJSON_PrintUnformatted(body);
   cJSON_Delete(body);
-  if (writer->failed || !json) { free(json); sse_write_failed(writer); return; }
+  if (writer->failed || !json) { cJSON_free(json); sse_write_failed(writer); return; }
   const char prefix[] = "event: ";
   const char middle[] = "\ndata: ";
   const char suffix[] = "\n\n";
@@ -307,7 +307,7 @@ static void send_sse_event(SseWriter *writer, const char *event, cJSON *body) {
       gateway_write_all(writer->fd, json, strlen(json), &deadline) ||
       gateway_write_all(writer->fd, suffix, sizeof suffix - 1, &deadline))
     sse_write_failed(writer);
-  free(json);
+  cJSON_free(json);
 }
 
 static int send_sse_start(SseWriter *writer, int fd) {
