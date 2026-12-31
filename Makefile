@@ -125,6 +125,14 @@ test-browser-subagent: motiris
 
 WEBTOOLS_TEST_CFLAGS ?= -O1 -g -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE
 WEBTOOLS_TEST_LDFLAGS ?= -Wl,-l:libcurl.so.4
+LINENOISE_TEST_CFLAGS ?= -O1 -g -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer
+
+# Exact-boundary UTF-8/edit regressions plus a truncated-input PTY check (#158).
+test-linenoise-memory:
+	@mkdir -p build
+	$(CC) $(LINENOISE_TEST_CFLAGS) -Ideps/linenoise \
+		tests/linenoise_memory.c -lutil -o build/linenoise-memory
+	ASAN_OPTIONS=detect_leaks=1 ./build/linenoise-memory all
 
 # Direct parser regression, including malformed/truncated DDG responses.
 test-webtools-parser:
@@ -238,5 +246,5 @@ install: motiris
 	install -m 0755 motiris $(PREFIX)/bin/motiris
 
 .PHONY: test test-shell test-browser-subagent test-filetools test-memory \
-	test-webtools-parser test-vision test-tts test-core-nofs test-nofs \
+	test-linenoise-memory test-webtools-parser test-vision test-tts test-core-nofs test-nofs \
 	test-persistence test-docker clean install plugins
