@@ -548,7 +548,12 @@ by that response, the returned copy is capped at 16 KiB, and worst-case JSON
 escaping of that copy is below 96 KiB. These are phase-wise application-owned
 bounds, not a claim about libcurl/libc internals or the outer agent history.
 The total timeout is configurable from 1 to 120 s (default 30 s); redirects
-are disabled and there is no background/idle network activity.
+are disabled and there is no background/idle network activity. Each call uses
+two bounded libcurl URL handles to compare scheme, hostname and effective
+port. A default Agent/environment credential is reused only for the same
+origin; a different origin requires `MOTIRIS_VISION_API_KEY` and otherwise
+fails before sending. Truly keyless configurations remain keyless. URL parts
+are freed before return; no credential copy or global state is added.
 
 Reference host measurements on 2026-11-15 (Linux x86_64, gcc `-O2`, stripped;
 baseline `0cfb043`) are:

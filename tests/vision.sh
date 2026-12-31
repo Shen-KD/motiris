@@ -2,6 +2,13 @@
 # Optional VISION_TOOLS=1 integration tests. All providers and images are local.
 set -e
 cd "$(dirname "$0")/.."
+mkdir -p build
+${CC:-cc} -O2 -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
+  -D_GNU_SOURCE -DMOTIRIS_VISION_TOOLS=1 \
+  -Iinclude -Isrc/vendor -Ideps/libcurl/include \
+  -ffunction-sections -fdata-sections tests/vision_origin_unit.c \
+  -Wl,--gc-sections -Wl,-l:libcurl.so.4 -o build/vision-origin-unit
+build/vision-origin-unit
 ROOT=$(pwd) python3 - <<'PY'
 import base64
 import hashlib
@@ -35,6 +42,17 @@ def reply(content):
         "role": "assistant", "content": content}}]}
 
 
+def authorization_kind(headers):
+    value = headers.get("Authorization")
+    known = {
+        None: "none",
+        "Bearer offline-test-key": "vision",
+        "Bearer agent-canary": "agent",
+        "Bearer environment-canary": "environment",
+    }
+    return known.get(value, "unexpected")
+
+
 class Provider(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -50,9 +68,15 @@ class Provider(http.server.BaseHTTPRequestHandler):
 
         # The optional tool sends one user with text + image_url content blocks.
         if isinstance(messages[0].get("content"), list):
-            vision_requests.append((request, self.headers))
+            vision_requests.append((request, authorization_kind(self.headers),
+                                    self.server.server_address[1]))
             question = messages[0]["content"][0]["text"]
-            if question == "provider-error":
+            if question == "redirect":
+                self.send_response(302)
+                self.send_header("Location", redirect_endpoint)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif question == "provider-error":
                 response(self, {"error": {"message": "provider down"}}, 500)
             elif question == "oversized-response":
                 response(self, reply("x" * 70000))
@@ -80,6 +104,16 @@ port = provider.server_address[1]
 thread = threading.Thread(target=provider.serve_forever, daemon=True)
 thread.start()
 endpoint = "http://127.0.0.1:%d/v1/chat/completions" % port
+other_provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+other_port = other_provider.server_address[1]
+other_thread = threading.Thread(target=other_provider.serve_forever, daemon=True)
+other_thread.start()
+other_endpoint = "http://127.0.0.1:%d/v1/chat/completions" % other_port
+redirect_provider = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+redirect_port = redirect_provider.server_address[1]
+redirect_thread = threading.Thread(target=redirect_provider.serve_forever, daemon=True)
+redirect_thread.start()
+redirect_endpoint = "http://127.0.0.1:%d/v1/chat/completions" % redirect_port
 
 try:
     with tempfile.TemporaryDirectory(prefix="motiris-vision-") as td:
@@ -109,8 +143,19 @@ try:
             "MOTIRIS_VISION_API_KEY": "offline-test-key",
         })
 
-        def run_case(args, max_bytes=None, vision_url=None, rss_file=None):
+        def run_case(args, max_bytes=None, vision_url=None, rss_file=None,
+                     key_mode="vision"):
             env = base_env.copy()
+            config_file = config / "config.json"
+            if config_file.exists():
+                config_file.unlink()
+            if key_mode != "vision":
+                env.pop("MOTIRIS_VISION_API_KEY", None)
+            if key_mode == "agent":
+                env["MOTIRIS_AGENT_KEY"] = "agent-canary"
+                config_file.write_text('{"api_key_env":"MOTIRIS_AGENT_KEY"}')
+            elif key_mode == "environment":
+                env["MOTIRIS_API_KEY"] = "environment-canary"
             if max_bytes is not None:
                 env["MOTIRIS_VISION_MAX_BYTES"] = str(max_bytes)
             if vision_url is not None:
@@ -133,10 +178,10 @@ try:
                            "question": "what is shown?"})
         assert result == {"description": "small image description",
                           "truncated": False, "input_bytes": 6}, result
-        request, headers = vision_requests[-1]
+        request, auth, origin = vision_requests[-1]
         assert request["model"] == "vision-test"
         assert "tools" not in request
-        assert headers["Authorization"] == "Bearer offline-test-key"
+        assert auth == "vision" and origin == port
         blocks = request["messages"][0]["content"]
         assert [b["type"] for b in blocks] == ["text", "image_url"]
         assert blocks[0]["text"] == "what is shown?"
@@ -163,6 +208,62 @@ try:
         assert "1..1048576" in result["error"]
         assert len(vision_requests) == before
 
+        # Same-origin inheritance is compatible; different origins fail closed.
+        result = run_case({"path": "small.bin", "mime": "image/png"},
+                          key_mode="agent")
+        assert result.get("description") == "small image description"
+        assert vision_requests[-1][1:] == ("agent", port)
+        before = len(vision_requests)
+        cross_origins = [
+            (other_endpoint, "agent"),
+            (other_endpoint, "environment"),
+            ("https://127.0.0.1:%d/v1/chat/completions" % port, "agent"),
+            ("http://localhost:%d/v1/chat/completions" % port, "agent"),
+        ]
+        for cross_url, key_mode in cross_origins:
+            result = run_case({"path": "small.bin", "mime": "image/png"},
+                              vision_url=cross_url, key_mode=key_mode)
+            assert "different origin" in result.get("error", ""), result
+            assert "canary" not in json.dumps(result)
+            assert len(vision_requests) == before
+
+        # A genuinely keyless client stays keyless on a different origin.
+        result = run_case({"path": "small.bin", "mime": "image/png"},
+                          vision_url=other_endpoint, key_mode="none")
+        assert result.get("description") == "small image description"
+        assert vision_requests[-1][1:] == ("none", other_port)
+
+        # An explicitly configured vision key is allowed on its vision origin.
+        result = run_case({"path": "small.bin", "mime": "image/png"},
+                          vision_url=other_endpoint)
+        assert result.get("description") == "small image description"
+        assert vision_requests[-1][1:] == ("vision", other_port)
+
+        # Malformed/userinfo endpoints are rejected before any request.
+        for invalid_url in [
+                "http:///v1/chat/completions",
+                "http://user@127.0.0.1:%d/v1/chat/completions" % other_port,
+                "http://127.0.0.1:bad/v1/chat/completions",
+                "http://127.0.0.1:65536/v1/chat/completions"]:
+            result = run_case({"path": "small.bin", "mime": "image/png"},
+                              vision_url=invalid_url)
+            assert "valid HTTP(S) URL" in result.get("error", ""), result
+            assert len(vision_requests) == before + 2
+
+        # No redirect or provider-error retry may forward the explicit key.
+        result = run_case({"path": "small.bin", "mime": "image/png",
+                           "question": "redirect"}, vision_url=other_endpoint)
+        assert "HTTP 302" in result.get("error", ""), result
+        assert vision_requests[-1][1:] == ("vision", other_port)
+        assert all(origin != redirect_port for _, _, origin in vision_requests)
+        before_redirect = len(vision_requests)
+        result = run_case({"path": "small.bin", "mime": "image/png",
+                           "question": "provider-error"},
+                          vision_url=other_endpoint)
+        assert "HTTP 500" in result.get("error", ""), result
+        assert len(vision_requests) == before_redirect + 1
+        assert vision_requests[-1][1:] == ("vision", other_port)
+
         # Provider/API failures and disconnected vision fallback stay bounded.
         result = run_case({"path": "small.bin", "mime": "image/png",
                            "question": "provider-error"})
@@ -185,7 +286,7 @@ try:
         result = run_case({"path": "maximum.bin", "mime": "image/jpeg",
                            "question": "maximum"}, max_bytes=1048576, rss_file=rss)
         assert result["input_bytes"] == 1048576
-        request, _ = vision_requests[-1]
+        request, _, _ = vision_requests[-1]
         url = request["messages"][0]["content"][1]["image_url"]["url"]
         decoded = base64.b64decode(url.split(",", 1)[1])
         assert len(decoded) == 1048576
@@ -193,8 +294,14 @@ try:
         if rss is not None:
             print("vision max-input peak RSS: %s KiB" % rss.read_text().strip())
 
-        print("vision: 10 integration cases passed (local mock only)")
+        print("vision: integration cases passed (local mock only)")
 finally:
+    redirect_provider.shutdown()
+    redirect_provider.server_close()
+    redirect_thread.join(timeout=5)
+    other_provider.shutdown()
+    other_provider.server_close()
+    other_thread.join(timeout=5)
     provider.shutdown()
     provider.server_close()
     thread.join(timeout=5)
