@@ -23,7 +23,7 @@ static char *err_json(const char *msg) {
   cJSON *e = cJSON_CreateObject();
   if (!e) return NULL;
   cJSON_AddStringToObject(e, "error", msg);
-  char *s = cJSON_PrintUnformatted(e);
+  char *s = motiris_json_print_malloc(e);
   cJSON_Delete(e);
   return s;
 }
@@ -160,17 +160,17 @@ static int save_memory(cJSON *mem, const char **error) {
   if (!printed) return save_fail(error, "cannot serialize memory file");
   size_t length = strlen(printed);
   if (length > MEMORY_FILE_MAX) {
-    free(printed);
+    cJSON_free(printed);
     return save_fail(error, "memory file exceeds 1 MiB limit");
   }
 
   char *path = memory_path(1, error);
-  if (!path) { free(printed); return -1; }
+  if (!path) { cJSON_free(printed); return -1; }
   size_t temporary_size = strlen(path) + sizeof(".tmp.XXXXXX");
   char *temporary = malloc(temporary_size);
   if (!temporary) {
     free(path);
-    free(printed);
+    cJSON_free(printed);
     return save_fail(error, "cannot allocate temporary memory path");
   }
   snprintf(temporary, temporary_size, "%s.tmp.XXXXXX", path);
@@ -179,7 +179,7 @@ static int save_memory(cJSON *mem, const char **error) {
   if (fd < 0) {
     free(temporary);
     free(path);
-    free(printed);
+    cJSON_free(printed);
     return save_fail(error, "cannot create temporary memory file");
   }
 
@@ -209,7 +209,7 @@ out:
   if (rc) unlink(temporary);
   free(temporary);
   free(path);
-  free(printed);
+  cJSON_free(printed);
   return rc;
 }
 
@@ -251,7 +251,7 @@ static char *mem_set_call(const char *args_json, void *ud) {
   cJSON *r = cJSON_CreateObject();
   if (!r) return NULL;
   cJSON_AddStringToObject(r, "ok", "stored");
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }
@@ -295,7 +295,7 @@ static char *mem_get_call(const char *args_json, void *ud) {
   }
   cJSON_Delete(mem);
   cJSON_Delete(args);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }

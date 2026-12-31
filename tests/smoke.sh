@@ -92,6 +92,7 @@ python3 tests/config_set.py
 python3 tests/config_env.py
 python3 tests/model_card_core.py
 python3 tests/install.py
+make -s test-json-allocator
 
 fi
 if test_in 8; then

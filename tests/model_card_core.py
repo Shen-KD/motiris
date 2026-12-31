@@ -215,7 +215,8 @@ def compile_probe(directory):
         "-I" + str(ROOT / "include"), "-I" + str(ROOT / "src/vendor"),
         "-I" + str(ROOT / "deps/libcurl/include"), str(source),
         str(ROOT / "src/core/agent.c"), str(ROOT / "src/core/transport.c"),
-        str(ROOT / "src/core/config.c"), str(ROOT / "src/vendor/cJSON.c"),
+        str(ROOT / "src/core/config.c"), str(ROOT / "src/core/json.c"),
+        str(ROOT / "src/vendor/cJSON.c"),
         "-Wl,-l:libcurl.so.4", "-o", str(binary),
     ], cwd=ROOT, check=True, timeout=30)
     return binary

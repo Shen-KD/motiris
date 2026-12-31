@@ -181,7 +181,7 @@ static int write_index(const char *root, cJSON *index) {
   if (fd >= 0) close(fd);
   if (rc && temp) unlink(temp);
   free(temp);
-  free(printed);
+  cJSON_free(printed);
   return rc;
 }
 

@@ -49,7 +49,7 @@ static char *shell_json_error(const char *message) {
   cJSON_AddBoolToObject(r, "stdout_truncated", 0);
   cJSON_AddBoolToObject(r, "stderr_truncated", 0);
   cJSON_AddStringToObject(r, "error", message);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }
@@ -158,21 +158,26 @@ static char *shell_result(struct shell_capture *out,
   cJSON_AddBoolToObject(r, "stdout_truncated", out->truncated);
   cJSON_AddBoolToObject(r, "stderr_truncated", err->truncated);
   if (error) cJSON_AddStringToObject(r, "error", error);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
+}
+
+static char *shell_string_error(const char *message) {
+  cJSON *error = cJSON_CreateString(message);
+  char *result = motiris_json_print_malloc(error);
+  cJSON_Delete(error);
+  return result;
 }
 
 static char *shell_call(const char *args_json, void *ud) {
   (void)ud;
   cJSON *args = cJSON_Parse(args_json);
-  if (!args) return cJSON_PrintUnformatted(
-      cJSON_CreateString("error: cannot parse arguments json"));
+  if (!args) return shell_string_error("error: cannot parse arguments json");
   cJSON *cmd = cJSON_GetObjectItemCaseSensitive(args, "command");
   if (!cJSON_IsString(cmd) || !cmd->valuestring) {
     cJSON_Delete(args);
-    return cJSON_PrintUnformatted(cJSON_CreateString(
-        "error: missing string field \"command\""));
+    return shell_string_error("error: missing string field \"command\"");
   }
   const char *command = cmd->valuestring;
 
@@ -182,7 +187,7 @@ static char *shell_call(const char *args_json, void *ud) {
     cJSON *r = cJSON_CreateObject();
     cJSON_AddStringToObject(r, "error", ban);
     free(ban);
-    char *s = cJSON_PrintUnformatted(r);
+    char *s = motiris_json_print_malloc(r);
     cJSON_Delete(r);
     return s;
   }
@@ -336,7 +341,7 @@ static char *time_call(const char *args_json, void *ud) {
   cJSON *r = cJSON_CreateObject();
   cJSON_AddStringToObject(r, "utc_iso8601", iso);
   cJSON_AddNumberToObject(r, "unix_seconds", (double)now);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }

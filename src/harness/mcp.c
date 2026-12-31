@@ -304,7 +304,7 @@ static char *mcp_request(McpConn *c, const char *method, cJSON *params) {
     goto fatal;
   }
   int write_result = mcp_write_line(c, line, &deadline);
-  free(line);
+  cJSON_free(line);
   if (write_result != 0) goto fatal;
 
   for (int tries = 0; tries < 64; tries++) {
@@ -329,7 +329,7 @@ static char *mcp_request(McpConn *c, const char *method, cJSON *params) {
     }
     cJSON *result = cJSON_GetObjectItemCaseSensitive(j, "result");
     char *out = cJSON_IsObject(result) || cJSON_IsArray(result)
-        ? cJSON_PrintUnformatted(result)
+        ? motiris_json_print_malloc(result)
         : strdup(cJSON_GetStringValue(result) ?: "null");
     cJSON_Delete(j);
     if (!out) {
@@ -353,7 +353,7 @@ static char *mcp_json_error(const char *message) {
   if (!out) return strdup("{\"error\":\"mcp request failed\"}");
   cJSON_AddStringToObject(out, "error", message && *message
                           ? message : "mcp server unreachable");
-  char *printed = cJSON_PrintUnformatted(out);
+  char *printed = motiris_json_print_malloc(out);
   cJSON_Delete(out);
   return printed;
 }
@@ -397,10 +397,10 @@ static char *mcp_tool_call(const char *args_json, void *ud) {
   } else {
     char *s = cJSON_PrintUnformatted(r);
     cJSON_AddStringToObject(out, "content", s);
-    free(s);
+    cJSON_free(s);
   }
   cJSON_Delete(r);
-  char *s = cJSON_PrintUnformatted(out);
+  char *s = motiris_json_print_malloc(out);
   cJSON_Delete(out);
   return s;
 }
@@ -512,13 +512,13 @@ int motiris_register_mcp_server(MotirisAgent *a, const char *name,
   struct timespec deadline;
   if (!nl || mcp_deadline(conn, &deadline) != 0
       || mcp_write_line(conn, nl ? nl : "", &deadline) != 0) {
-    free(nl);
+    cJSON_free(nl);
     fprintf(stderr, "motiris mcp: %s initialized notification failed: %s\n",
             name, conn->error);
     mcp_close(conn);
     return -1;
   }
-  free(nl);
+  cJSON_free(nl);
 
   char *tl = mcp_request(conn, "tools/list", NULL);
   if (!tl) {
@@ -555,7 +555,7 @@ int motiris_register_mcp_server(MotirisAgent *a, const char *name,
     mt->description = desc ? strdup(desc) : strdup("MCP tool");
     /* schema: reuse server-provided inputSchema if present, else open */
     cJSON *sch = cJSON_GetObjectItemCaseSensitive(t, "inputSchema");
-    mt->parameters = sch ? cJSON_PrintUnformatted(sch)
+    mt->parameters = sch ? motiris_json_print_malloc(sch)
                          : strdup("{\"type\":\"object\"}");
     mt->call = mcp_tool_call;
     mt->ud = u;

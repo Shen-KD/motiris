@@ -114,6 +114,31 @@ plugins: examples/hello_plugin.so plugins/context_compaction/context_compaction.
 test: motiris plugins
 	sh tests/smoke.sh
 
+# cJSON custom-hook ownership, print/copy OOM and shell-tree cleanup.
+test-json-allocator:
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
+		-DHARNESS_HOOKS_GATEWAY tests/json_harness_hooks.c \
+		src/vendor/cJSON.c src/core/json.c -Wl,--gc-sections -Wl,--wrap=free \
+		$(LDFLAGS) -o build/json-harness-hooks-gateway
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
+		-DHARNESS_HOOKS_SESSION tests/json_harness_hooks.c \
+		src/vendor/cJSON.c src/core/json.c -Wl,--gc-sections -Wl,--wrap=free \
+		$(LDFLAGS) -o build/json-harness-hooks-session
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
+		-DHARNESS_HOOKS_MCP tests/json_harness_hooks.c \
+		src/vendor/cJSON.c src/core/json.c -Wl,--gc-sections -Wl,--wrap=free \
+		$(LDFLAGS) -o build/json-harness-hooks-mcp
+	./build/json-harness-hooks-gateway
+	./build/json-harness-hooks-session
+	./build/json-harness-hooks-mcp
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o build/shell-json-unit \
+		tests/shell_json_unit.c src/vendor/cJSON.c src/core/json.c $(LDFLAGS)
+	./build/shell-json-unit
+	$(MAKE) test-core-nofs NOFS_DIR=build/nofs-json-oom \
+		NOFS_CFLAGS='$(NOFS_CFLAGS) -DMOTIRIS_TEST_MALLOC_WRAP' \
+		CC='$(CC) -Wl,--wrap=malloc'
+
 test-shell: motiris
 	python3 tests/shell.py
 
@@ -130,7 +155,7 @@ WEBTOOLS_TEST_LDFLAGS ?= -Wl,-l:libcurl.so.4
 test-webtools-parser:
 	@mkdir -p build
 	$(CC) $(WEBTOOLS_TEST_CFLAGS) $(CPPFLAGS) \
-		tests/webtools_parser.c src/vendor/cJSON.c \
+		tests/webtools_parser.c src/vendor/cJSON.c src/core/json.c \
 		$(WEBTOOLS_TEST_LDFLAGS) -o build/webtools-parser
 	build/webtools-parser
 
@@ -138,14 +163,14 @@ test-webtools-parser:
 test-filetools: motiris
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o build/filetools-unit \
-		tests/filetools_unit.c src/vendor/cJSON.c $(LDFLAGS)
+		tests/filetools_unit.c src/vendor/cJSON.c src/core/json.c $(LDFLAGS)
 	./build/filetools-unit
 
 # Host memory file fault injection plus model-driven integration coverage.
 test-memory: motiris
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o build/memory-unit \
-		tests/memory_unit.c src/vendor/cJSON.c $(LDFLAGS)
+		tests/memory_unit.c src/vendor/cJSON.c src/core/json.c $(LDFLAGS)
 	./build/memory-unit
 	python3 tests/memory.py
 

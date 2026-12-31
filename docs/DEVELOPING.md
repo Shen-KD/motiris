@@ -29,7 +29,8 @@ deps/         linenoise (line editing), libcurl dev headers (curl 8.18 ABI)
 
 ```
 make                  # compiles per-component .o -> .a -> motiris
-make test             # offline smoke suite (27 checks, mock LLM/MCP)
+make test             # offline smoke suite (mock LLM/MCP)
+make test-json-allocator # cJSON custom hooks, print/copy OOM and ownership tests
 make test-docker      # same suite in a throwaway debian container
 sh tests/perf.sh      # cold-start latency, peak RSS, agent-loop guard
 make FILE_TOOLS=0     # optional POSIX file backend -> bounded stubs
@@ -48,6 +49,19 @@ make test-vision      # clean optional build + bounded local-provider tests
 make TTS_TOOLS=1      # opt in to host-only REPL external TTS adapter
 make test-tts         # clean optional build + fake-engine integration tests
 ```
+
+### cJSON allocator ownership
+
+cJSON print buffers belong to the active cJSON hooks. Immediately consumed
+buffers must be released with `cJSON_free`. Buffers crossing a public or
+long-lived libc-ownership boundary (request bodies, `MotirisTool.call`
+results, session exports and MCP strings) use
+`motiris_json_print_malloc(item)`: it prints, copies the exact result into a
+libc buffer, and releases the original exactly once, including copy OOM.
+The helper does not consume or delete `item`; callers retain tree ownership.
+Run `make test-json-allocator` after changing JSON serialization. It covers
+non-libc hooks, gateway print OOM, shell temporary-tree ownership and local
+allocation balance; the existing default-hook suites cover normal behavior.
 
 ### Platform matrix and resource bounds
 
