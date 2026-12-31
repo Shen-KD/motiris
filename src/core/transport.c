@@ -772,6 +772,8 @@ static char *spawn_curl(const char *url, const char *auth,
 #endif  /* MOTIRIS_NO_FILESYSTEM */
 
 /* ---------------- echo backend ---------------- */
+static char *transport_error(const char *msg);
+
 static char *echo_response(const char *body) {
   /* Round 1 (no tool result yet): ask for a shell tool call so the whole
    * loop is exercised. Round 2 (tool result present): final answer. */
@@ -914,6 +916,10 @@ char *motiris_transport_send(const char *backend, const char *url,
     if (!j) { if (err) *err = transport_error("bad request json"); return NULL; }
     char *pretty = cJSON_PrintUnformatted(j);
     cJSON_Delete(j);
+    if (!pretty) {
+      if (err) *err = transport_error("echo response serialization failed");
+      return NULL;
+    }
     char *r = echo_response(pretty);
     cJSON_free(pretty);
     return r;

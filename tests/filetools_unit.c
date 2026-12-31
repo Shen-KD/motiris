@@ -218,10 +218,11 @@ static void check_tool_result_ownership_with_hooks(void) {
   cJSON_InitHooks(&hooks);
   char *result = read_file_call("{}", NULL);
   expect_error_message(result, "path required (string)");
-  cJSON_InitHooks(NULL); /* every cJSON tree is gone before restoring hooks */
-  if (!hook_allocations || !hook_deallocations || hook_foreign_frees)
-    die("custom cJSON hooks did not observe balanced owned allocations");
   free(result); /* public tool results always belong to libc malloc */
+  cJSON_InitHooks(NULL); /* every cJSON tree is gone before restoring hooks */
+  if (!hook_allocations || hook_allocations != hook_deallocations ||
+      hook_foreign_frees)
+    die("custom cJSON hooks did not observe balanced owned allocations");
 }
 
 static char *call_write(const char *path, const char *content) {

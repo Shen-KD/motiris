@@ -146,6 +146,13 @@ published by `.github/workflows/release.yml`.
 
 ### Fixed
 
+- cJSON custom allocator hooks no longer cross allocator boundaries (#164):
+  local print buffers use `cJSON_free`, while request bodies, tool results,
+  public snapshots and MCP-owned strings use `motiris_json_print_malloc` to
+  return libc-owned copies. Print/copy OOM releases hook-owned originals;
+  gateway and echo serialization failures fail closed, and shell argument
+  errors release their temporary trees. Default/custom-hook, leak and focused
+  OOM regressions cover core, tools, gateway, MCP and session-index paths.
 - Cancellation restores run-time history retention exactly (#43): turns
   evicted while a run is active to make room for its assistant/tool messages
   were freed on the spot, so a cooperative cancel rolled back only the new

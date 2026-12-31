@@ -249,6 +249,7 @@ static int gateway_write_all(int fd, const char *buf, size_t len,
 static void send_json(int fd, int code, cJSON *body) {
   char *s = cJSON_PrintUnformatted(body);
   cJSON_Delete(body);
+  if (!s) return;
   char hdr[256];
   const char *reason = code == 200 ? "OK" :
                        code == 401 ? "Unauthorized" :

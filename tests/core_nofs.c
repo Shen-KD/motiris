@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+char *motiris_transport_send(const char *backend, const char *url,
+                             const char *auth, const char *body,
+                             MotirisCancelCallback *cancel_cb, void *cancel_ud,
+                             char **err, char **error_body);
+
 int motiris_register_core_tools_count(void) { return 0; }
 const MotirisTool *motiris_core_tools(void) { return NULL; }
 const char *motiris_tool_schema(const char *name) {
@@ -312,6 +317,7 @@ typedef struct {
 
 static size_t json_hook_live;
 static int json_hook_oom;
+static size_t json_hook_oom_size;
 static void *json_hook_last_allocation;
 static size_t json_hook_last_allocation_frees;
 
@@ -328,7 +334,8 @@ void *__wrap_malloc(size_t size) {
 #endif
 
 static void *json_hook_malloc(size_t size) {
-  if (json_hook_oom || size > (size_t)-1 - sizeof(JsonHookHeader)) return NULL;
+  if (json_hook_oom || size == json_hook_oom_size ||
+      size > (size_t)-1 - sizeof(JsonHookHeader)) return NULL;
   JsonHookHeader *header = json_hook_libc_malloc(sizeof *header + size);
   if (!header) return NULL;
   header->magic = JSON_HOOK_MAGIC;
@@ -405,6 +412,28 @@ out:
   return ok ? 0 : 1;
 }
 
+static int json_echo_print_oom_test(void) {
+  char *response = NULL;
+  char *error = NULL;
+  /* cJSON's unformatted print buffer starts at 256 bytes; request nodes and
+   * strings use different sizes, so this fails serialization after parsing. */
+  json_hook_oom_size = 256;
+  response = motiris_transport_send("echo", NULL, NULL,
+                                    "{\"messages\":[]}", NULL, NULL,
+                                    &error, NULL);
+  json_hook_oom_size = 0;
+  if (response || !error ||
+      strcmp(error, "echo response serialization failed")) {
+    fprintf(stderr, "core-nofs hooks: echo print OOM was not handled: %s\n",
+            error ? error : "missing error");
+    free(response);
+    free(error);
+    return 1;
+  }
+  free(error);
+  return 0;
+}
+
 /* cJSON print buffers belong to its process-global hooks, while public core
  * results remain libc malloc buffers. No registered shell intentionally sends
  * the echo tool call through string_result as an unknown-tool error. */
@@ -418,7 +447,7 @@ static int json_nonlibc_hooks_test(void) {
 
   json_hook_live = 0;
   cJSON_InitHooks(&hooks);
-  if (json_print_malloc_test()) goto out;
+  if (json_print_malloc_test() || json_echo_print_oom_test()) goto out;
   a = motiris_new();
   b = motiris_new();
   if (!a || !b) goto out;

@@ -26,6 +26,7 @@ typedef struct JsonHookHeader {
 static JsonHookHeader *hook_allocations;
 static size_t hook_live;
 static size_t hook_owned_libc_frees;
+static int hook_oom;
 static int failures;
 
 void *__real_free(void *ptr);
@@ -52,7 +53,7 @@ void __wrap_free(void *ptr) {
 }
 
 static void *hook_malloc(size_t size) {
-  if (size > (size_t)-1 - sizeof(JsonHookHeader)) return NULL;
+  if (hook_oom || size > (size_t)-1 - sizeof(JsonHookHeader)) return NULL;
   JsonHookHeader *header = malloc(sizeof *header + size);
   if (!header) return NULL;
   header->size = size;
@@ -130,6 +131,20 @@ static void gateway_tests(void) {
         "send_json changed the HTTP status");
   check(strstr(received, "{\"status\":\"ok\"}") != NULL,
         "send_json changed the JSON body: %s", received);
+
+  check(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0,
+        "OOM socketpair failed");
+  body = cJSON_CreateObject();
+  cJSON_AddStringToObject(body, "status", "oom");
+  hook_oom = 1;
+  send_json(sv[0], 500, body);
+  hook_oom = 0;
+  shutdown(sv[0], SHUT_WR);
+  size_t received_len = read_to_eof(sv[1], received, sizeof received);
+  close(sv[0]);
+  close(sv[1]);
+  check(received_len == 0, "print OOM wrote a partial response: %s", received);
+  check(hook_live == 0, "print OOM leaked %zu hook allocations", hook_live);
 
   check(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0,
         "SSE socketpair failed");
