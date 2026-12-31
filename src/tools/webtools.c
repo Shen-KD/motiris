@@ -9,10 +9,14 @@
 
 #include <curl/curl.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
 
 #define FETCH_CAP (64 * 1024)
 
@@ -22,6 +26,70 @@ static char *err_json(const char *msg) {
   char *s = cJSON_PrintUnformatted(e);
   cJSON_Delete(e);
   return s;
+}
+
+static int http_url(const char *url) {
+  const char *host;
+  if (!strncasecmp(url, "http://", 7)) host = url + 7;
+  else if (!strncasecmp(url, "https://", 8)) host = url + 8;
+  else return 0;
+  return *host != '\0';
+}
+
+static int forbidden_v4(uint32_t v) {
+  unsigned a = v >> 24, b = (v >> 16) & 255, c = (v >> 8) & 255;
+  return a == 0 || a == 10 || a == 127 || a >= 224 ||
+         (a == 100 && b >= 64 && b <= 127) ||
+         (a == 169 && b == 254) ||
+         (a == 172 && b >= 16 && b <= 31) ||
+         (a == 192 && b == 0 && (c == 0 || c == 2)) ||
+         (a == 192 && b == 88 && c == 99) || (a == 192 && b == 168) ||
+         (a == 198 && (b == 18 || b == 19)) ||
+         (a == 198 && b == 51 && c == 100) ||
+         (a == 203 && b == 0 && c == 113);
+}
+
+static int forbidden_v6(const struct in6_addr *addr) {
+  const unsigned char *s = addr->s6_addr;
+  if (IN6_IS_ADDR_V4MAPPED(addr)) {
+    uint32_t v = ((uint32_t)s[12] << 24) | ((uint32_t)s[13] << 16) |
+                 ((uint32_t)s[14] << 8) | s[15];
+    return forbidden_v4(v);
+  }
+  /* Fail closed outside global unicast, including local, mapped-compatible,
+   * NAT64, multicast, unspecified and reserved destinations. */
+  if ((s[0] & 0xe0) != 0x20) return 1;
+  if (s[0] == 0x20 && s[1] == 0x02) return 1; /* 6to4 embeds IPv4. */
+  if (s[0] == 0x3f && s[1] == 0xfe) return 1;  /* deprecated 6bone. */
+  if (s[0] == 0x20 && s[1] == 0x01) {
+    if (s[2] == 0 && s[3] == 0) return 1;      /* Teredo embeds IPv4. */
+    if (s[2] == 0 && (s[3] & 0xf0) == 0x10) return 1; /* ORCHID. */
+    if (s[2] == 0 && s[3] == 0x02 && s[4] == 0 && s[5] == 0)
+      return 1;                                /* benchmarking. */
+    if (s[2] == 0x0d && s[3] == 0xb8) return 1; /* documentation. */
+  }
+  return 0;
+}
+
+static curl_socket_t open_web_socket(void *ud, curlsocktype purpose,
+                                     struct curl_sockaddr *address) {
+  int *denied = ud;
+  int forbidden = 1;
+  if (purpose == CURLSOCKTYPE_IPCXN && address) {
+    if (address->family == AF_INET && address->addrlen >= sizeof(struct sockaddr_in)) {
+      const struct sockaddr_in *sin = (const struct sockaddr_in *)&address->addr;
+      forbidden = forbidden_v4(ntohl(sin->sin_addr.s_addr));
+    } else if (address->family == AF_INET6 &&
+               address->addrlen >= sizeof(struct sockaddr_in6)) {
+      const struct sockaddr_in6 *sin = (const struct sockaddr_in6 *)&address->addr;
+      forbidden = forbidden_v6(&sin->sin6_addr);
+    }
+  }
+  if (forbidden) {
+    *denied = 1;
+    return CURL_SOCKET_BAD;
+  }
+  return socket(address->family, address->socktype, address->protocol);
 }
 
 /* strip <script>..</script>, <style>..</style> and remaining tags */
@@ -102,19 +170,35 @@ static size_t wbuf_cb(char *p, size_t sz, size_t nm, void *ud) {
     b->data[b->len] = '\0';
   }
 
-  /* Report discarded bytes as consumed so libcurl drains the response. */
-  return n;
+  /* A short write aborts the transfer instead of draining discarded bytes. */
+  return b->truncated ? keep : n;
 }
 
 static char *get_url(const char *url, char *errb, size_t errn,
                      int *truncated) {
   *truncated = 0;
+  if (!http_url(url)) {
+    snprintf(errb, errn, "only non-empty http/https URLs are allowed");
+    return NULL;
+  }
   CURL *c = curl_easy_init();
   if (!c) { snprintf(errb, errn, "curl init failed"); return NULL; }
 
   WBuf b = {0};
+  int denied = 0;
+  int policy_ok = curl_easy_setopt(c, CURLOPT_PROXY, "") == CURLE_OK;
+  policy_ok &= curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https") == CURLE_OK;
+  policy_ok &= curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https") == CURLE_OK;
+  policy_ok &= curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, open_web_socket) == CURLE_OK;
+  policy_ok &= curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, &denied) == CURLE_OK;
+  if (!policy_ok) {
+    snprintf(errb, errn, "URL security policy unavailable");
+    curl_easy_cleanup(c);
+    return NULL;
+  }
   curl_easy_setopt(c, CURLOPT_URL, url);
   curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
   curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
   curl_easy_setopt(c, CURLOPT_USERAGENT, "motiris/0.1");
   curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, wbuf_cb);
@@ -135,13 +219,18 @@ static char *get_url(const char *url, char *errb, size_t errn,
     free(b.data);
     return NULL;
   }
-  if (rc != CURLE_OK) {
-    snprintf(errb, errn, "curl: %s", curl_easy_strerror(rc));
+  if (denied) {
+    snprintf(errb, errn, "URL target address is not publicly routable");
     free(b.data);
     return NULL;
   }
   if (http != 200) {
     snprintf(errb, errn, "http status %ld", http);
+    free(b.data);
+    return NULL;
+  }
+  if (rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && b.truncated)) {
+    snprintf(errb, errn, "curl: %s", curl_easy_strerror(rc));
     free(b.data);
     return NULL;
   }
