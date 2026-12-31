@@ -114,7 +114,7 @@ plugins: examples/hello_plugin.so plugins/context_compaction/context_compaction.
 test: motiris plugins
 	sh tests/smoke.sh
 
-# cJSON custom-hook ownership, gateway print-OOM and shell-tree cleanup.
+# cJSON custom-hook ownership, print/copy OOM and shell-tree cleanup.
 test-json-allocator:
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections \
@@ -135,6 +135,9 @@ test-json-allocator:
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o build/shell-json-unit \
 		tests/shell_json_unit.c src/vendor/cJSON.c src/core/json.c $(LDFLAGS)
 	./build/shell-json-unit
+	$(MAKE) test-core-nofs NOFS_DIR=build/nofs-json-oom \
+		NOFS_CFLAGS='$(NOFS_CFLAGS) -DMOTIRIS_TEST_MALLOC_WRAP' \
+		CC='$(CC) -Wl,--wrap=malloc'
 
 test-shell: motiris
 	python3 tests/shell.py
