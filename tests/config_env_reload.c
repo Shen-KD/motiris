@@ -1,6 +1,7 @@
 /* Same-process env ownership and precedence regressions (#74). */
 #include "motiris.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,31 @@ int __wrap_unsetenv(const char *key) {
   int rc = __real_unsetenv(key);
   if (observer_armed && !strcmp(key, "MOTIRIS_API_KEY")) observer_publish();
   return rc;
+}
+
+static const char *fail_strdup_value;
+static const char *fail_setenv_key;
+static int strdup_failure_count;
+static int setenv_failure_count;
+
+char *__real_strdup(const char *value);
+char *__wrap_strdup(const char *value) {
+  if (fail_strdup_value && !strcmp(value, fail_strdup_value)) {
+    strdup_failure_count++;
+    errno = ENOMEM;
+    return NULL;
+  }
+  return __real_strdup(value);
+}
+
+int __real_setenv(const char *key, const char *value, int overwrite);
+int __wrap_setenv(const char *key, const char *value, int overwrite) {
+  if (fail_setenv_key && !strcmp(key, fail_setenv_key)) {
+    setenv_failure_count++;
+    errno = ENOMEM;
+    return -1;
+  }
+  return __real_setenv(key, value, overwrite);
 }
 
 static void *observe_key(void *unused) {
@@ -100,10 +126,102 @@ static int load_from(const char *home) {
   return setenv("MOTIRIS_HOME", home, 1) || (motiris_load_env(), 0);
 }
 
-int main(void) {
+static int rotation_case(const char *root) {
+  char empty_home[1024], old_home[1024], new_home[1024];
+  char old_env[8192] = "", new_env[8192] = "";
+  for (int i = 0; i < 64; i++) {
+    char line[128];
+    int n = snprintf(line, sizeof line,
+                     "MOTIRIS_ROTATE_OLD_%02d=old-value-%02d\n", i, i);
+    CHECK(n > 0 && (size_t)n < sizeof line &&
+          strlen(old_env) + (size_t)n < sizeof old_env,
+          "format old rotation env");
+    strcat(old_env, line);
+    n = snprintf(line, sizeof line,
+                 "MOTIRIS_ROTATE_NEW_%02d=new-value-%02d\n", i, i);
+    CHECK(n > 0 && (size_t)n < sizeof line &&
+          strlen(new_env) + (size_t)n < sizeof new_env,
+          "format new rotation env");
+    strcat(new_env, line);
+  }
+  CHECK(!make_case(empty_home, sizeof empty_home, root, "rotation-empty", "",
+                   "{}"), "create empty rotation case");
+  CHECK(!load_from(empty_home), "clear provenance before rotation");
+  CHECK(!make_case(old_home, sizeof old_home, root, "rotation-old", old_env,
+                   "{}"), "create old rotation case");
+  CHECK(!make_case(new_home, sizeof new_home, root, "rotation-new", new_env,
+                   "{}"), "create new rotation case");
+  CHECK(!load_from(old_home), "load 64 old rotation keys");
+  CHECK(!load_from(new_home), "rotate to 64 different keys");
+  for (int i = 0; i < 64; i++) {
+    char key[64], expected[64];
+    snprintf(key, sizeof key, "MOTIRIS_ROTATE_NEW_%02d", i);
+    snprintf(expected, sizeof expected, "new-value-%02d", i);
+    const char *value = getenv(key);
+    CHECK(value && !strcmp(value, expected),
+          "new key lost during full-table rotation");
+    snprintf(key, sizeof key, "MOTIRIS_ROTATE_OLD_%02d", i);
+    CHECK(!getenv(key), "old key survived full-table rotation");
+  }
+  return 0;
+}
+
+static int failed_replacement_case(const char *root, int fail_strdup) {
+  const char *kind = fail_strdup ? "strdup" : "setenv";
+  char empty_home[1024], old_home[1024], new_home[1024];
+  char empty_name[64], old_name[64], new_name[64];
+  char key[64], old_value[64], new_value[64];
+  char old_env[160], new_env[160];
+  snprintf(key, sizeof key, "MOTIRIS_FAIL_%s", fail_strdup ? "STRDUP" : "SETENV");
+  snprintf(old_value, sizeof old_value, "old-%s-value", kind);
+  snprintf(new_value, sizeof new_value, "new-%s-value", kind);
+  snprintf(old_env, sizeof old_env, "%s=%s\n", key, old_value);
+  snprintf(new_env, sizeof new_env, "%s=%s\n", key, new_value);
+  snprintf(empty_name, sizeof empty_name, "failure-%s-empty", kind);
+  snprintf(old_name, sizeof old_name, "failure-%s-old", kind);
+  snprintf(new_name, sizeof new_name, "failure-%s-new", kind);
+  CHECK(!make_case(empty_home, sizeof empty_home, root, empty_name, "", "{}") &&
+        !make_case(old_home, sizeof old_home, root, old_name, old_env, "{}") &&
+        !make_case(new_home, sizeof new_home, root, new_name, new_env, "{}"),
+        "create failure injection cases");
+  CHECK(!load_from(empty_home), "clear provenance before failure injection");
+  CHECK(!load_from(old_home), "load old value before failure injection");
+  const char *value = getenv(key);
+  CHECK(value && !strcmp(value, old_value), "old value not loaded");
+
+  if (fail_strdup) {
+    fail_strdup_value = new_value;
+    strdup_failure_count = 0;
+  } else {
+    fail_setenv_key = key;
+    setenv_failure_count = 0;
+  }
+  CHECK(!load_from(new_home), "reload with injected replacement failure");
+  fail_strdup_value = NULL;
+  fail_setenv_key = NULL;
+  CHECK(fail_strdup ? strdup_failure_count == 1 : setenv_failure_count == 1,
+        "replacement failure was not injected exactly once");
+  value = getenv(key);
+  CHECK(value && !strcmp(value, old_value),
+        "failed replacement removed or changed the old environment value");
+  CHECK(!load_from(new_home), "retry replacement after injected failure");
+  value = getenv(key);
+  CHECK(value && !strcmp(value, new_value),
+        "failed replacement lost old file provenance");
+  CHECK(!load_from(empty_home), "remove key after successful retry");
+  CHECK(!getenv(key), "successful retry left stale provenance");
+  return 0;
+}
+
+int main(int argc, char **argv) {
   char root[] = "/tmp/motiris-env-reload-XXXXXX";
   char a[1024], b[1024], c[1024];
   CHECK(mkdtemp(root), "mkdtemp failed");
+  if (argc == 2 && !strcmp(argv[1], "strdup-failure"))
+    return failed_replacement_case(root, 1);
+  if (argc == 2 && !strcmp(argv[1], "setenv-failure"))
+    return failed_replacement_case(root, 0);
+  CHECK(argc == 1, "unknown test selector");
   CHECK(!make_case(a, sizeof a, root, "a",
                    "MOTIRIS_API_KEY=key-A\n"
                    "MOTIRIS_MODEL=file-A\n"
@@ -176,6 +294,10 @@ int main(void) {
   CHECK(!check_config(b, "newer-shell-model", "https://shell.invalid"),
         "shell change without reload did not take precedence");
 
-  puts("config-env-reload: A->B, keyless home and explicit shell ownership passed");
+  CHECK(!rotation_case(root), "64-to-64 distinct-key rotation");
+  CHECK(!failed_replacement_case(root, 1), "strdup failure preserves old entry");
+  CHECK(!failed_replacement_case(root, 0), "setenv failure preserves old entry");
+
+  puts("config-env-reload: rotation and replacement-failure ownership passed");
   return 0;
 }

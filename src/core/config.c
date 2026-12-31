@@ -48,10 +48,15 @@ static char *config_dir(void) {
 struct file_env {
   char *key;
   char *value;
-  int seen;
+};
+struct staged_file_env {
+  struct file_env env;
+  int retain_current;
 };
 static struct file_env file_envs[ENV_FILE_MAX_KEYS];
+static struct staged_file_env staged_file_envs[ENV_FILE_MAX_KEYS];
 static int n_file_envs;
+static int n_staged_file_envs;
 
 static int file_env_index(const char *key) {
   for (int i = 0; i < n_file_envs; i++)
@@ -59,42 +64,55 @@ static int file_env_index(const char *key) {
   return -1;
 }
 
+static int staged_file_env_index(const char *key) {
+  for (int i = 0; i < n_staged_file_envs; i++)
+    if (!strcmp(staged_file_envs[i].env.key, key)) return i;
+  return -1;
+}
+
 static void begin_file_env_reload(void) {
-  for (int i = 0; i < n_file_envs; i++) file_envs[i].seen = 0;
+  n_staged_file_envs = 0;
 }
 
 static void finish_file_env_reload(void) {
-  int kept = 0;
   for (int i = 0; i < n_file_envs; i++) {
-    if (file_envs[i].seen) {
-      if (kept != i) file_envs[kept] = file_envs[i];
-      kept++;
-      continue;
+    int staged = staged_file_env_index(file_envs[i].key);
+    if (staged < 0) {
+      const char *current = getenv(file_envs[i].key);
+      if (current && !strcmp(current, file_envs[i].value))
+        unsetenv(file_envs[i].key);
     }
-    const char *current = getenv(file_envs[i].key);
-    if (current && !strcmp(current, file_envs[i].value))
-      unsetenv(file_envs[i].key);
-    free(file_envs[i].key);
-    free(file_envs[i].value);
+    if (staged < 0 || !staged_file_envs[staged].retain_current) {
+      free(file_envs[i].key);
+      free(file_envs[i].value);
+    }
   }
-  n_file_envs = kept;
+  for (int i = 0; i < n_staged_file_envs; i++)
+    file_envs[i] = staged_file_envs[i].env;
+  n_file_envs = n_staged_file_envs;
+  n_staged_file_envs = 0;
 }
 
 static void setenv_default(const char *key, const char *val) {
   if (!val || !*val) return;
+  if (staged_file_env_index(key) >= 0) return; /* first file entry wins */
   int old = file_env_index(key);
-  if (old >= 0 && file_envs[old].seen) return; /* first file entry wins */
   const char *current = getenv(key);
   if (current && (old < 0 || strcmp(current, file_envs[old].value)))
     return; /* pre-existing or explicitly changed shell value */
   if (strlen(key) >= ENV_FILE_KEY_MAX ||
-      (old < 0 && n_file_envs >= ENV_FILE_MAX_KEYS)) {
+      n_staged_file_envs >= ENV_FILE_MAX_KEYS) {
     fprintf(stderr, "motiris: env file key limit reached; entry skipped\n");
     return;
   }
-  char *owned_key = old < 0 ? strdup(key) : NULL;
+  if (old >= 0) {
+    staged_file_envs[n_staged_file_envs].env = file_envs[old];
+    staged_file_envs[n_staged_file_envs].retain_current = 1;
+    n_staged_file_envs++;
+  }
+  char *owned_key = strdup(key);
   char *owned_value = strdup(val);
-  if ((old < 0 && !owned_key) || !owned_value) {
+  if (!owned_key || !owned_value) {
     free(owned_key);
     free(owned_value);
     fprintf(stderr, "motiris: unable to retain env file entry\n");
@@ -106,16 +124,10 @@ static void setenv_default(const char *key, const char *val) {
     fprintf(stderr, "motiris: unable to apply env file entry\n");
     return;
   }
-  if (old >= 0) {
-    free(file_envs[old].value);
-    file_envs[old].value = owned_value;
-    file_envs[old].seen = 1;
-  } else {
-    file_envs[n_file_envs].key = owned_key;
-    file_envs[n_file_envs].value = owned_value;
-    file_envs[n_file_envs].seen = 1;
-    n_file_envs++;
-  }
+  int staged = old >= 0 ? staged_file_env_index(key) : n_staged_file_envs++;
+  staged_file_envs[staged].env.key = owned_key;
+  staged_file_envs[staged].env.value = owned_value;
+  staged_file_envs[staged].retain_current = 0;
 }
 
 /* 1 = shell-exported (wins over config.json); 0 = unset or unchanged file value */
