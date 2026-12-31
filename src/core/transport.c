@@ -615,8 +615,10 @@ static char *find_curl(void) {
 extern char **environ;
 
 /* Build before fork: no allocation or environment mutation in the child.
- * Long secrets are scrubbed wherever embedded; short ones require exact matches
- * so a one-byte credential cannot destroy PATH or other functional state. */
+ * Provider API-key variables are excluded by name for every request, including
+ * keyless requests and CLI overrides. Long selected secrets are also scrubbed
+ * wherever embedded; short ones require exact matches so a one-byte credential
+ * cannot destroy PATH or other functional state. */
 static char **curl_child_env(const char *auth) {
   static const char prefix[] = "Authorization: Bearer ";
   const char *secret = auth && !strncmp(auth, prefix, sizeof prefix - 1)
@@ -629,9 +631,12 @@ static char **curl_child_env(const char *auth) {
   size_t kept = 0;
   for (size_t i = 0; i < count; i++) {
     const char *equals = strchr(environ[i], '=');
-    if (secret_len && equals &&
+    size_t name_len = equals ? (size_t)(equals - environ[i]) : 0;
+    int api_key_name = (name_len == 3 && !memcmp(environ[i], "KEY", 3)) ||
+        (name_len >= 4 && !memcmp(equals - 4, "_KEY", 4));
+    if (api_key_name || (secret_len && equals &&
         (secret_len >= 8 ? strstr(equals + 1, secret) != NULL
-                         : strcmp(equals + 1, secret) == 0))
+                         : strcmp(equals + 1, secret) == 0)))
       continue;
     child[kept++] = environ[i];
   }

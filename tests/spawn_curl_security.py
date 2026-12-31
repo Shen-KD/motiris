@@ -386,10 +386,50 @@ sys.stdout.buffer.write(body + b"\\n__MOTIRIS_HTTP_STATUS__:200")
                 raise AssertionError(
                     "spawned curl exposed the test canary in argv or environment")
 
-            # Exercise the real MOTIRIS_API_KEY path and an arbitrary configured
-            # api_key_env. No -k override is used in either case. Scrub the exact
-            # secret wherever it occurs while preserving functional child state.
+            # Every provider credential is excluded by name, independently of
+            # which credential (if any) supplies the Authorization header. The
+            # selected value is also scrubbed from arbitrary copied variables.
             env_failures = []
+            provider_secrets = {
+                "MOTIRIS_API_KEY": "issue-86-default-provider-secret",
+                "ISSUE_86_PROVIDER_KEY": "issue-86-custom-provider-secret",
+            }
+            cli_secret = "issue-86-distinct-cli-secret"
+
+            def check_secret_env(label, secret_env, selected=None):
+                expect_ok(invoke(provider, secret_env,
+                                 key=selected if label == "cli-override" else None))
+                record = json.loads(trace.read_text())
+                secrets = list(provider_secrets.values())
+                if selected is not None:
+                    secrets.append(selected)
+                leaked = [name for name, value in record["env"].items()
+                          if any(secret in value for secret in secrets)]
+                argv = json.dumps(record["argv"])
+                if leaked or any(secret in argv for secret in secrets):
+                    env_failures.append(
+                        "%s leaked provider credentials through: %r" %
+                        (label, leaked))
+                for name in ("PATH", "HOME", "MOTIRIS_CURL", "SPAWN_TRACE",
+                             "NO_PROXY", "no_proxy", "CURL_CA_BUNDLE",
+                             "ISSUE_86_KEEP"):
+                    if record["env"].get(name) != secret_env[name]:
+                        env_failures.append(
+                            "%s lost functional environment %s" % (label, name))
+
+            # A CLI-selected key must not leave either old provider key behind.
+            (root / "config.json").write_text(
+                json.dumps({"api_key_env": "ISSUE_86_PROVIDER_KEY"}))
+            cli_env = observed_env.copy()
+            cli_env.update(provider_secrets)
+            cli_env.update({
+                "CURL_CA_BUNDLE": str(root / "cli-ca-bundle"),
+                "ISSUE_86_KEEP": "retain-me",
+            })
+            check_secret_env("cli-override", cli_env, selected=cli_secret)
+
+            # Use distinct default and custom api_key_env values so a passing
+            # check cannot depend on the selected secret matching both variables.
             for label, key_env in (("default", None),
                                    ("custom", "ISSUE_86_PROVIDER_KEY")):
                 if key_env:
@@ -398,31 +438,37 @@ sys.stdout.buffer.write(body + b"\\n__MOTIRIS_HTTP_STATUS__:200")
                 elif (root / "config.json").exists():
                     (root / "config.json").unlink()
                 secret_env = observed_env.copy()
+                secret_env.update(provider_secrets)
+                selected = provider_secrets[key_env or "MOTIRIS_API_KEY"]
                 secret_env.update({
-                    "MOTIRIS_API_KEY": CANARY,
-                    "ISSUE_86_PROVIDER_KEY": CANARY,
-                    "ISSUE_86_SECRET_COPY": "prefix-" + CANARY + "-suffix",
+                    "ISSUE_86_SECRET_COPY": "prefix-" + selected + "-suffix",
+                    "CURL_CA_BUNDLE": str(root / (label + "-ca-bundle")),
                     "ISSUE_86_KEEP": "retain-me",
                 })
-                expect_ok(invoke(provider, secret_env, key=None))
-                record = json.loads(trace.read_text())
-                leaked = [name for name, value in record["env"].items()
-                          if CANARY in value]
-                if leaked or CANARY in json.dumps(record["argv"]):
-                    env_failures.append(
-                        "%s api_key_env leaked the canary through: %r" %
-                        (label, leaked))
-                for name in ("PATH", "MOTIRIS_CURL", "SPAWN_TRACE",
-                             "ISSUE_86_KEEP"):
-                    if record["env"].get(name) != secret_env[name]:
-                        env_failures.append(
-                            "spawned curl lost functional environment " + name)
+                check_secret_env(label, secret_env)
+
+            # A provider with no api_key_env is explicitly keyless even when
+            # credentials are present in the parent environment.
+            (root / "config.json").write_text(json.dumps({
+                "providers": [{
+                    "name": "keyless", "model": "keyless-model",
+                    "base_url": "http://127.0.0.1:%d/v1/chat/completions" %
+                                provider.server_port,
+                }],
+            }))
+            keyless_env = observed_env.copy()
+            keyless_env.update(provider_secrets)
+            keyless_env.update({
+                "CURL_CA_BUNDLE": str(root / "keyless-ca-bundle"),
+                "ISSUE_86_KEEP": "retain-me",
+            })
+            check_secret_env("keyless", keyless_env)
             if env_failures:
                 raise AssertionError("; ".join(env_failures))
 
             # A short secret must not scrub unrelated values merely because they
-            # contain the same byte. Empty secrets disable filtering, while long
-            # secrets still scrub complete and embedded copies.
+            # contain the same byte. Empty secrets disable value filtering, while
+            # long secrets still scrub complete and embedded copies.
             for label, secret in (("short", "a"), ("empty", ""), ("long", CANARY)):
                 if (root / "config.json").exists():
                     (root / "config.json").unlink()
