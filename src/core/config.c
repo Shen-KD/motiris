@@ -44,6 +44,7 @@ static char *config_dir(void) {
  * from the new file. A same-value setenv has no observable provenance change;
  * only a different-value shell modification transfers ownership. */
 #define ENV_FILE_MAX_KEYS 64
+#define ENV_FILE_TRACK_MAX_KEYS (2 * ENV_FILE_MAX_KEYS)
 #define ENV_FILE_KEY_MAX 128
 struct file_env {
   char *key;
@@ -53,7 +54,7 @@ struct staged_file_env {
   struct file_env env;
   int retain_current;
 };
-static struct file_env file_envs[ENV_FILE_MAX_KEYS];
+static struct file_env file_envs[ENV_FILE_TRACK_MAX_KEYS];
 static struct staged_file_env staged_file_envs[ENV_FILE_MAX_KEYS];
 static int n_file_envs;
 static int n_staged_file_envs;
@@ -99,16 +100,43 @@ static void abort_file_env_reload(void) {
     if (staged->retain_current) continue;
     int old = file_env_index(staged->env.key);
     const char *current = getenv(staged->env.key);
+    int restore_failed = 0;
     if (current && !strcmp(current, staged->env.value)) {
       if (old >= 0)
-        setenv(staged->env.key, file_envs[old].value, 1);
+        restore_failed = setenv(staged->env.key, file_envs[old].value, 1);
       else
-        unsetenv(staged->env.key);
+        restore_failed = unsetenv(staged->env.key);
+    }
+    if (restore_failed) {
+      /* The actual value is still ours. Keep its truthful provenance instead
+       * of claiming the old file value survived an incomplete rollback. */
+      fprintf(stderr,
+              "motiris: env rollback incomplete for %.127s; "
+              "retaining actual value provenance\n", staged->env.key);
+      if (old >= 0) {
+        free(file_envs[old].key);
+        free(file_envs[old].value);
+        file_envs[old] = staged->env;
+      } else {
+        /* setenv_default reserves this slot before applying a new key. */
+        file_envs[n_file_envs++] = staged->env;
+      }
+      continue;
     }
     free(staged->env.key);
     free(staged->env.value);
   }
   n_staged_file_envs = 0;
+}
+
+static int file_env_rollback_capacity(void) {
+  int needed = n_file_envs;
+  for (int i = 0; i < n_staged_file_envs; i++) {
+    struct staged_file_env *staged = &staged_file_envs[i];
+    if (!staged->retain_current && file_env_index(staged->env.key) < 0)
+      needed++;
+  }
+  return needed < ENV_FILE_TRACK_MAX_KEYS;
 }
 
 static void setenv_default(const char *key, const char *val) {
@@ -119,7 +147,8 @@ static void setenv_default(const char *key, const char *val) {
   if (current && (old < 0 || strcmp(current, file_envs[old].value)))
     return; /* pre-existing or explicitly changed shell value */
   if (strlen(key) >= ENV_FILE_KEY_MAX ||
-      n_staged_file_envs >= ENV_FILE_MAX_KEYS) {
+      n_staged_file_envs >= ENV_FILE_MAX_KEYS ||
+      (old < 0 && !file_env_rollback_capacity())) {
     fprintf(stderr, "motiris: env file key limit reached; entry skipped\n");
     return;
   }

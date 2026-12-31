@@ -28,8 +28,16 @@ static void observer_publish(void) {
   pthread_mutex_unlock(&observer_lock);
 }
 
+static const char *fail_unsetenv_key;
+static int unsetenv_failure_count;
+
 int __real_unsetenv(const char *key);
 int __wrap_unsetenv(const char *key) {
+  if (fail_unsetenv_key && !strcmp(key, fail_unsetenv_key)) {
+    unsetenv_failure_count++;
+    errno = ENOMEM;
+    return -1;
+  }
   int rc = __real_unsetenv(key);
   if (observer_armed && !strcmp(key, "MOTIRIS_API_KEY")) observer_publish();
   return rc;
@@ -37,6 +45,7 @@ int __wrap_unsetenv(const char *key) {
 
 static const char *fail_strdup_value;
 static const char *fail_setenv_key;
+static int fail_setenv_after;
 static int strdup_failure_count;
 static int setenv_failure_count;
 
@@ -53,6 +62,10 @@ char *__wrap_strdup(const char *value) {
 int __real_setenv(const char *key, const char *value, int overwrite);
 int __wrap_setenv(const char *key, const char *value, int overwrite) {
   if (fail_setenv_key && !strcmp(key, fail_setenv_key)) {
+    if (fail_setenv_after > 0) {
+      fail_setenv_after--;
+      return __real_setenv(key, value, overwrite);
+    }
     setenv_failure_count++;
     errno = ENOMEM;
     return -1;
@@ -64,6 +77,13 @@ static size_t fail_malloc_size;
 static int fail_env_open, fail_fgets_after = -1;
 static int malloc_failure_count, open_failure_count, read_failure_count;
 static FILE *failed_fgets_stream;
+
+static int is_env_file_path(const char *path) {
+  const char *home = getenv("MOTIRIS_HOME");
+  if (!home) return 0;
+  size_t n = strlen(home);
+  return !strncmp(path, home, n) && !strcmp(path + n, "/env");
+}
 
 void *__real_malloc(size_t size);
 void *__wrap_malloc(size_t size) {
@@ -77,7 +97,7 @@ void *__wrap_malloc(size_t size) {
 
 FILE *__real_fopen(const char *path, const char *mode);
 FILE *__wrap_fopen(const char *path, const char *mode) {
-  if (fail_env_open) {
+  if (fail_env_open && is_env_file_path(path)) {
     open_failure_count++;
     errno = EACCES;
     return NULL;
@@ -85,19 +105,29 @@ FILE *__wrap_fopen(const char *path, const char *mode) {
   return __real_fopen(path, mode);
 }
 
+static int inject_fgets_failure(FILE *stream) {
+  if (fail_fgets_after < 0) return 0;
+  if (!fail_fgets_after) {
+    fail_fgets_after = -1;
+    failed_fgets_stream = stream;
+    read_failure_count++;
+    errno = EIO;
+    return 1;
+  }
+  fail_fgets_after--;
+  return 0;
+}
+
 char *__real_fgets(char *line, int size, FILE *stream);
 char *__wrap_fgets(char *line, int size, FILE *stream) {
-  if (fail_fgets_after >= 0) {
-    if (!fail_fgets_after) {
-      fail_fgets_after = -1;
-      failed_fgets_stream = stream;
-      read_failure_count++;
-      errno = EIO;
-      return NULL;
-    }
-    fail_fgets_after--;
-  }
+  if (inject_fgets_failure(stream)) return NULL;
   return __real_fgets(line, size, stream);
+}
+
+char *__real___fgets_chk(char *line, size_t cap, int size, FILE *stream);
+char *__wrap___fgets_chk(char *line, size_t cap, int size, FILE *stream) {
+  if (inject_fgets_failure(stream)) return NULL;
+  return __real___fgets_chk(line, cap, size, stream);
 }
 
 int __real_ferror(FILE *stream);
@@ -325,6 +355,69 @@ static int aborted_reload_case(const char *root, int kind) {
   return 0;
 }
 
+static int rollback_failure_case(const char *root, int existing_key) {
+  const char *kind = existing_key ? "setenv" : "unsetenv";
+  const char *source = "expanded-value";
+  const char *old_env = existing_key ? "MOTIRIS_MODEL=old-model\n" :
+                                       "MOTIRIS_ROLLBACK_OLD=old-value\n";
+  const char *new_env =
+      "MOTIRIS_MODEL=new-model\n"
+      "MOTIRIS_ABORT_EXPANSION=${MOTIRIS_EXPANSION_SOURCE}\n";
+  const char *config =
+      "{\"model\":\"config-model\","
+      "\"base_url\":\"https://config.invalid\"}";
+  char empty_home[1024], old_home[1024], new_home[1024];
+  char empty_name[64], old_name[64], new_name[64];
+  snprintf(empty_name, sizeof empty_name, "rollback-%s-empty", kind);
+  snprintf(old_name, sizeof old_name, "rollback-%s-old", kind);
+  snprintf(new_name, sizeof new_name, "rollback-%s-new", kind);
+  CHECK(!make_case(empty_home, sizeof empty_home, root, empty_name, "", "{}") &&
+        !make_case(old_home, sizeof old_home, root, old_name, old_env, config) &&
+        !make_case(new_home, sizeof new_home, root, new_name, new_env, config),
+        "create rollback failure cases");
+  CHECK(!unsetenv("MOTIRIS_MODEL") && !unsetenv("MOTIRIS_BASE_URL"),
+        "clear earlier explicit shell config");
+  CHECK(!load_from(empty_home), "clear provenance before rollback failure");
+  CHECK(!load_from(old_home), "load state before rollback failure");
+  const char *model = getenv("MOTIRIS_MODEL");
+  CHECK(existing_key ? model && !strcmp(model, "old-model") : !model,
+        "unexpected model before rollback failure");
+  CHECK(!setenv("MOTIRIS_EXPANSION_SOURCE", source, 1),
+        "set rollback expansion source");
+
+  fail_malloc_size = strlen(source) + 1;
+  malloc_failure_count = 0;
+  if (existing_key) {
+    fail_setenv_key = "MOTIRIS_MODEL";
+    fail_setenv_after = 1; /* Initial update succeeds; restoration fails. */
+    setenv_failure_count = 0;
+  } else {
+    fail_unsetenv_key = "MOTIRIS_MODEL";
+    unsetenv_failure_count = 0;
+  }
+  CHECK(!load_from(new_home), "abort reload after initial model update");
+  fail_malloc_size = 0;
+  fail_setenv_key = NULL;
+  fail_setenv_after = 0;
+  fail_unsetenv_key = NULL;
+  CHECK(malloc_failure_count == 1, "rollback expansion failure not injected once");
+  CHECK(existing_key ? setenv_failure_count == 1 : unsetenv_failure_count == 1,
+        "rollback restoration failure not injected exactly once");
+  model = getenv("MOTIRIS_MODEL");
+  CHECK(model && !strcmp(model, "new-model"),
+        "failed restoration did not leave the staged actual value");
+  CHECK(!check_config(new_home, "config-model", "https://config.invalid"),
+        "unrolled-back value has false shell provenance");
+
+  CHECK(!load_from(new_home), "successful reload after rollback failure");
+  CHECK(!check_config(new_home, "config-model", "https://config.invalid"),
+        "reconciled provenance changed after successful reload");
+  CHECK(!load_from(empty_home), "clear key after reconciled rollback failure");
+  CHECK(!getenv("MOTIRIS_MODEL"), "reconciled rollback left stale provenance");
+  CHECK(!unsetenv("MOTIRIS_EXPANSION_SOURCE"), "clear rollback expansion source");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   char root[] = "/tmp/motiris-env-reload-XXXXXX";
   char a[1024], b[1024], c[1024];
@@ -339,6 +432,10 @@ int main(int argc, char **argv) {
     return aborted_reload_case(root, 1);
   if (argc == 2 && !strcmp(argv[1], "read-failure"))
     return aborted_reload_case(root, 2);
+  if (argc == 2 && !strcmp(argv[1], "rollback-setenv-failure"))
+    return rollback_failure_case(root, 1);
+  if (argc == 2 && !strcmp(argv[1], "rollback-unsetenv-failure"))
+    return rollback_failure_case(root, 0);
   CHECK(argc == 1, "unknown test selector");
   CHECK(!make_case(a, sizeof a, root, "a",
                    "MOTIRIS_API_KEY=key-A\n"
@@ -418,6 +515,8 @@ int main(int argc, char **argv) {
   CHECK(!aborted_reload_case(root, 0), "expansion malloc failure aborts reload");
   CHECK(!aborted_reload_case(root, 1), "non-ENOENT open failure aborts reload");
   CHECK(!aborted_reload_case(root, 2), "read failure aborts reload");
+  CHECK(!rollback_failure_case(root, 1), "setenv rollback failure reconciliation");
+  CHECK(!rollback_failure_case(root, 0), "unsetenv rollback failure reconciliation");
 
   puts("config-env-reload: rotation, failure retention and abort rollback passed");
   return 0;
