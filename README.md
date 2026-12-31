@@ -471,10 +471,16 @@ Optional host-backed tool (only with `VISION_TOOLS=1`):
   to 30 s and is capped at 120 s (`MOTIRIS_VISION_TIMEOUT_S`). Provider
   responses are capped at 64 KiB and returned descriptions at 16 KiB.
   `MOTIRIS_VISION_MODEL`, `MOTIRIS_VISION_BASE_URL` and
-  `MOTIRIS_VISION_API_KEY` override the agent's model/endpoint/key. Images
-  leave the device: configure only a trusted provider. Redirects are not
-  followed; errors return bounded JSON and the outer agent can continue in
-  text. This is not local inference, video, generation, or MCU support.
+  `MOTIRIS_VISION_API_KEY` override the agent's model/endpoint/key. Without a
+  dedicated vision key, the default Agent or `MOTIRIS_API_KEY` credential is
+  reused only when scheme, hostname and effective port match the default
+  provider (including default-port equivalence); a different origin fails
+  before any request. With no default credential, the request remains keyless.
+  Vision URLs must be unambiguous HTTP(S) URLs without userinfo. Images leave
+  the device: configure only a trusted provider. Redirects are not followed;
+  errors return bounded JSON without credentials or full URLs and the outer
+  agent can continue in text. This is not local inference, video, generation,
+  or MCU support.
 
 Optional host-only REPL speech output (only with `TTS_TOOLS=1`):
 

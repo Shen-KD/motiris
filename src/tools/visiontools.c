@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -269,6 +270,72 @@ static size_t response_write(char *ptr, size_t size, size_t nmemb, void *ud) {
   return n;
 }
 
+/* Return 0 only for two unambiguous HTTP(S) URLs. The allocated parts are
+ * bounded by the endpoint length checks and released before returning. */
+static int vision_same_origin(const char *provider_url, const char *vision_url,
+                              int *same) {
+  CURLU *provider = curl_url();
+  CURLU *vision = curl_url();
+  char *provider_scheme = NULL, *vision_scheme = NULL;
+  char *provider_host = NULL, *vision_host = NULL;
+  char *provider_port = NULL, *vision_port = NULL;
+  char *provider_zone = NULL, *vision_zone = NULL;
+  int ok = -1;
+  const char *provider_authority = provider_url ? strstr(provider_url, "://") : NULL;
+  const char *vision_authority = vision_url ? strstr(vision_url, "://") : NULL;
+  if (!provider || !vision || !provider_authority || !vision_authority ||
+      !provider_authority[3] || provider_authority[3] == '/' ||
+      !vision_authority[3] || vision_authority[3] == '/')
+    goto done;
+  if (curl_url_set(provider, CURLUPART_URL, provider_url,
+                   CURLU_DISALLOW_USER) != CURLUE_OK ||
+      curl_url_set(vision, CURLUPART_URL, vision_url,
+                   CURLU_DISALLOW_USER) != CURLUE_OK ||
+      curl_url_get(provider, CURLUPART_SCHEME, &provider_scheme, 0) != CURLUE_OK ||
+      curl_url_get(vision, CURLUPART_SCHEME, &vision_scheme, 0) != CURLUE_OK ||
+      curl_url_get(provider, CURLUPART_HOST, &provider_host, 0) != CURLUE_OK ||
+      curl_url_get(vision, CURLUPART_HOST, &vision_host, 0) != CURLUE_OK ||
+      curl_url_get(provider, CURLUPART_PORT, &provider_port,
+                   CURLU_DEFAULT_PORT) != CURLUE_OK ||
+      curl_url_get(vision, CURLUPART_PORT, &vision_port,
+                   CURLU_DEFAULT_PORT) != CURLUE_OK)
+    goto done;
+  CURLUcode provider_zone_rc = curl_url_get(provider, CURLUPART_ZONEID,
+                                            &provider_zone, 0);
+  CURLUcode vision_zone_rc = curl_url_get(vision, CURLUPART_ZONEID,
+                                          &vision_zone, 0);
+  if ((provider_zone_rc != CURLUE_OK &&
+       provider_zone_rc != CURLUE_NO_ZONEID) ||
+      (vision_zone_rc != CURLUE_OK && vision_zone_rc != CURLUE_NO_ZONEID))
+    goto done;
+  /* Zone IDs participate in origin identity. Bound both before comparing and
+   * treat a missing ID as different from a present one. */
+  if ((provider_zone && strnlen(provider_zone, 256) > 255) ||
+      (vision_zone && strnlen(vision_zone, 256) > 255))
+    goto done;
+  if ((strcasecmp(provider_scheme, "http") && strcasecmp(provider_scheme, "https")) ||
+      (strcasecmp(vision_scheme, "http") && strcasecmp(vision_scheme, "https")))
+    goto done;
+  *same = !strcasecmp(provider_scheme, vision_scheme) &&
+          !strcasecmp(provider_host, vision_host) &&
+          !strcmp(provider_port, vision_port) &&
+          ((!provider_zone && !vision_zone) ||
+           (provider_zone && vision_zone && !strncmp(provider_zone, vision_zone, 256)));
+  ok = 0;
+done:
+  curl_free(provider_scheme);
+  curl_free(vision_scheme);
+  curl_free(provider_host);
+  curl_free(vision_host);
+  curl_free(provider_port);
+  curl_free(vision_port);
+  curl_free(provider_zone);
+  curl_free(vision_zone);
+  curl_url_cleanup(provider);
+  curl_url_cleanup(vision);
+  return ok;
+}
+
 static char *post_vision(const char *url, const char *key, const char *body,
                          long timeout, long *status, char *errb, size_t errn) {
   CURL *curl = curl_easy_init();
@@ -421,13 +488,33 @@ static char *vision_call(const char *args_json, void *ud) {
   const char *url = getenv("MOTIRIS_VISION_BASE_URL");
   if (!url || !*url) url = motiris_base_url(agent);
   const char *key = getenv("MOTIRIS_VISION_API_KEY");
-  if (!key || !*key) key = motiris_api_key(agent);
+  int dedicated_key = key && *key;
+  if (!dedicated_key) key = motiris_api_key(agent);
   if (!key || !*key) key = getenv("MOTIRIS_API_KEY");
   if (!model || !*model || strlen(model) > 255 ||
       !url || !*url || strlen(url) > 2047) {
     free(data_url);
     cJSON_Delete(args);
     return err_json("vision model or endpoint is missing/too long");
+  }
+  const char *provider_url = motiris_base_url(agent);
+  int inherited_key = !dedicated_key && key && *key;
+  if (inherited_key && (!provider_url || !*provider_url)) {
+    free(data_url);
+    cJSON_Delete(args);
+    return err_json("vision endpoint has a different origin; configure MOTIRIS_VISION_API_KEY");
+  }
+  int same_origin = 0;
+  const char *origin_url = inherited_key ? provider_url : url;
+  if (vision_same_origin(origin_url, url, &same_origin)) {
+    free(data_url);
+    cJSON_Delete(args);
+    return err_json("vision endpoint must be a valid HTTP(S) URL without userinfo");
+  }
+  if (inherited_key && !same_origin) {
+    free(data_url);
+    cJSON_Delete(args);
+    return err_json("vision endpoint has a different origin; configure MOTIRIS_VISION_API_KEY");
   }
 
   char *body = build_vision_request(model, question, data_url);
