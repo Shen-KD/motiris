@@ -279,9 +279,10 @@ static int vision_same_origin(const char *provider_url, const char *vision_url,
   char *provider_scheme = NULL, *vision_scheme = NULL;
   char *provider_host = NULL, *vision_host = NULL;
   char *provider_port = NULL, *vision_port = NULL;
+  char *provider_zone = NULL, *vision_zone = NULL;
   int ok = -1;
-  const char *provider_authority = strstr(provider_url, "://");
-  const char *vision_authority = strstr(vision_url, "://");
+  const char *provider_authority = provider_url ? strstr(provider_url, "://") : NULL;
+  const char *vision_authority = vision_url ? strstr(vision_url, "://") : NULL;
   if (!provider || !vision || !provider_authority || !vision_authority ||
       !provider_authority[3] || provider_authority[3] == '/' ||
       !vision_authority[3] || vision_authority[3] == '/')
@@ -299,12 +300,27 @@ static int vision_same_origin(const char *provider_url, const char *vision_url,
       curl_url_get(vision, CURLUPART_PORT, &vision_port,
                    CURLU_DEFAULT_PORT) != CURLUE_OK)
     goto done;
+  CURLUcode provider_zone_rc = curl_url_get(provider, CURLUPART_ZONEID,
+                                            &provider_zone, 0);
+  CURLUcode vision_zone_rc = curl_url_get(vision, CURLUPART_ZONEID,
+                                          &vision_zone, 0);
+  if ((provider_zone_rc != CURLUE_OK &&
+       provider_zone_rc != CURLUE_NO_ZONEID) ||
+      (vision_zone_rc != CURLUE_OK && vision_zone_rc != CURLUE_NO_ZONEID))
+    goto done;
+  /* Zone IDs participate in origin identity. Bound both before comparing and
+   * treat a missing ID as different from a present one. */
+  if ((provider_zone && strnlen(provider_zone, 256) > 255) ||
+      (vision_zone && strnlen(vision_zone, 256) > 255))
+    goto done;
   if ((strcasecmp(provider_scheme, "http") && strcasecmp(provider_scheme, "https")) ||
       (strcasecmp(vision_scheme, "http") && strcasecmp(vision_scheme, "https")))
     goto done;
   *same = !strcasecmp(provider_scheme, vision_scheme) &&
           !strcasecmp(provider_host, vision_host) &&
-          !strcmp(provider_port, vision_port);
+          !strcmp(provider_port, vision_port) &&
+          ((!provider_zone && !vision_zone) ||
+           (provider_zone && vision_zone && !strncmp(provider_zone, vision_zone, 256)));
   ok = 0;
 done:
   curl_free(provider_scheme);
@@ -313,6 +329,8 @@ done:
   curl_free(vision_host);
   curl_free(provider_port);
   curl_free(vision_port);
+  curl_free(provider_zone);
+  curl_free(vision_zone);
   curl_url_cleanup(provider);
   curl_url_cleanup(vision);
   return ok;
@@ -479,8 +497,15 @@ static char *vision_call(const char *args_json, void *ud) {
     cJSON_Delete(args);
     return err_json("vision model or endpoint is missing/too long");
   }
+  const char *provider_url = motiris_base_url(agent);
+  if (!dedicated_key && key && *key && (!provider_url || !*provider_url)) {
+    free(data_url);
+    cJSON_Delete(args);
+    return err_json("vision endpoint has a different origin; configure MOTIRIS_VISION_API_KEY");
+  }
   int same_origin = 0;
-  if (vision_same_origin(motiris_base_url(agent), url, &same_origin)) {
+  const char *origin_url = provider_url && *provider_url ? provider_url : url;
+  if (vision_same_origin(origin_url, url, &same_origin)) {
     free(data_url);
     cJSON_Delete(args);
     return err_json("vision endpoint must be a valid HTTP(S) URL without userinfo");

@@ -7,7 +7,8 @@ ${CC:-cc} -O2 -std=c11 -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L \
   -D_GNU_SOURCE -DMOTIRIS_VISION_TOOLS=1 \
   -Iinclude -Isrc/vendor -Ideps/libcurl/include \
   -ffunction-sections -fdata-sections tests/vision_origin_unit.c \
-  -Wl,--gc-sections -Wl,-l:libcurl.so.4 -o build/vision-origin-unit
+  src/vendor/cJSON.o libmotiris_core.a \
+  -Wl,--gc-sections -Wl,-l:libcurl.so.4 -pthread -o build/vision-origin-unit
 build/vision-origin-unit
 ROOT=$(pwd) python3 - <<'PY'
 import base64
@@ -239,7 +240,19 @@ try:
         assert result.get("description") == "small image description"
         assert vision_requests[-1][1:] == ("vision", other_port)
 
+        # A cleared provider URL must not crash an explicit independent vision
+        # endpoint; inherited credentials still fail closed without an origin.
+        before_null_base = len(vision_requests)
+        null_base = subprocess.run(
+            [str(root / "build/vision-origin-unit"), "--null-base", other_endpoint],
+            cwd=workspace, env=base_env, text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=20)
+        assert null_base.returncode == 0, (null_base.stdout, null_base.stderr)
+        assert len(vision_requests) == before_null_base + 1
+        assert vision_requests[-1][1:] == ("vision", other_port)
+
         # Malformed/userinfo endpoints are rejected before any request.
+        before = len(vision_requests)
         for invalid_url in [
                 "http:///v1/chat/completions",
                 "http://user@127.0.0.1:%d/v1/chat/completions" % other_port,
@@ -248,7 +261,7 @@ try:
             result = run_case({"path": "small.bin", "mime": "image/png"},
                               vision_url=invalid_url)
             assert "valid HTTP(S) URL" in result.get("error", ""), result
-            assert len(vision_requests) == before + 2
+            assert len(vision_requests) == before
 
         # No redirect or provider-error retry may forward the explicit key.
         result = run_case({"path": "small.bin", "mime": "image/png",
