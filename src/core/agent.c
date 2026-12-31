@@ -732,7 +732,7 @@ static int message_size(const cJSON *message, size_t *size) {
   char *printed = cJSON_PrintUnformatted(message);
   if (!printed) return -1;
   *size = strlen(printed);
-  free(printed);
+  cJSON_free(printed);
   return 0;
 }
 
@@ -1093,7 +1093,7 @@ static char *build_request(MotirisAgent *a, const char *model) {
     cJSON_AddBoolToObject(req, "think_mode", !strcmp(a->think_mode, "on"));
   if (a->max_tokens > 0) cJSON_AddNumberToObject(req, "max_tokens", a->max_tokens);
   if (a->stream) cJSON_AddTrueToObject(req, "stream");
-  char *body = cJSON_PrintUnformatted(req);
+  char *body = motiris_json_print_malloc(req);
   cJSON_Delete(req);
   return body;
 }
@@ -1140,7 +1140,7 @@ static cJSON *canonical_assistant_message(const cJSON *message) {
 
 static char *string_result(const char *text) {
   cJSON *j = cJSON_CreateString(text);
-  char *printed = cJSON_PrintUnformatted(j);
+  char *printed = motiris_json_print_malloc(j);
   cJSON_Delete(j);
   return printed;
 }

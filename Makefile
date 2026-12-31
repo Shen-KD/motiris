@@ -138,14 +138,14 @@ test-webtools-parser:
 test-filetools: motiris
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o build/filetools-unit \
-		tests/filetools_unit.c src/vendor/cJSON.c $(LDFLAGS)
+		tests/filetools_unit.c src/core/json.c src/vendor/cJSON.c $(LDFLAGS)
 	./build/filetools-unit
 
 # Host memory file fault injection plus model-driven integration coverage.
 test-memory: motiris
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o build/memory-unit \
-		tests/memory_unit.c src/vendor/cJSON.c $(LDFLAGS)
+		tests/memory_unit.c src/core/json.c src/vendor/cJSON.c $(LDFLAGS)
 	./build/memory-unit
 	python3 tests/memory.py
 

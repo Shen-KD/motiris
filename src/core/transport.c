@@ -571,7 +571,7 @@ static char *libcurl_send_stream(const char *url, const char *auth,
   free(s.line.data);
   free(s.raw.data);
   free(s.error.data);
-  char *printed = cJSON_PrintUnformatted(resp);
+  char *printed = motiris_json_print_malloc(resp);
   cJSON_Delete(resp);
   return printed;
 }
@@ -808,7 +808,7 @@ static char *echo_response(const char *body) {
   cJSON_AddStringToObject(resp, "id", "chatcmpl-echo");
   cJSON_AddStringToObject(resp, "object", "chat.completion");
 
-  char *s = cJSON_PrintUnformatted(resp);
+  char *s = motiris_json_print_malloc(resp);
   cJSON_Delete(resp);
   return s;
 }
@@ -859,7 +859,7 @@ char *motiris_transport_send_stream(const char *backend, const char *url,
   }
   char *response = motiris_transport_send(backend, url, auth, buffered,
                                           cancel, cancel_ud, err, error_body);
-  free(buffered);
+  cJSON_free(buffered);
   return response;
 }
 
@@ -915,7 +915,7 @@ char *motiris_transport_send(const char *backend, const char *url,
     char *pretty = cJSON_PrintUnformatted(j);
     cJSON_Delete(j);
     char *r = echo_response(pretty);
-    free(pretty);
+    cJSON_free(pretty);
     return r;
   }
 #ifdef MOTIRIS_NO_FILESYSTEM

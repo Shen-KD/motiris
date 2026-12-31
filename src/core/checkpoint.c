@@ -130,7 +130,7 @@ static int validate_messages(const cJSON *messages, const char **error) {
     char *record = cJSON_PrintUnformatted(message);
     if (!record) return fail(error, "cannot serialize message");
     size_t length = strlen(record);
-    free(record);
+    cJSON_free(record);
     if (length > SNAPSHOT_MAX_RECORD_BYTES)
       return fail(error, "snapshot record budget exceeded");
     bytes += length;
@@ -160,7 +160,7 @@ static char *digest_messages(const cJSON *messages, const char *session_id) {
     hash ^= *p;
     hash *= UINT64_C(1099511628211);
   }
-  free(payload);
+  cJSON_free(payload);
   char *digest = malloc(17);
   if (digest) snprintf(digest, 17, "%016llx", (unsigned long long)hash);
   return digest;
@@ -200,7 +200,7 @@ int motiris_session_export(MotirisAgent *agent, const char *session_id,
     fail(error, SAVE_ERROR);
     goto out;
   }
-  printed = cJSON_PrintUnformatted(root);
+  printed = motiris_json_print_malloc(root);
   if (!printed) { fail(error, SAVE_ERROR); goto out; }
   size_t used = strlen(printed);
   if (used > SNAPSHOT_MAX_BYTES) {

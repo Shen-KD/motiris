@@ -989,7 +989,7 @@ int motiris_set_config(const char *key, const char *value) {
 
   printf("motiris: set %s in %s\n", key, path);
   free(temp);
-  free(printed);
+  cJSON_free(printed);
   cJSON_Delete(root);
   free(path);
   free(dir);
@@ -1000,7 +1000,7 @@ fail:
   if (temp_fd >= 0) close(temp_fd);
   if (temp_created) unlink(temp);
   free(temp);
-  free(printed);
+  cJSON_free(printed);
   cJSON_Delete(node);
   cJSON_Delete(root);
   free(path);

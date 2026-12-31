@@ -10,6 +10,10 @@
 /* JSON: vendored cJSON (MIT, DaveGamble/cJSON) - single-file, tiny. */
 #include <cJSON.h>
 
+/* Print compact JSON into a libc-malloc'd copy. The caller must free the
+ * returned buffer with free(), regardless of the active cJSON hooks. */
+char *motiris_json_print_malloc(const cJSON *item);
+
 /* ---- Agent ---- */
 typedef struct MotirisAgent MotirisAgent;
 
