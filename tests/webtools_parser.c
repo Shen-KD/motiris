@@ -197,9 +197,9 @@ static void expect_url_rejected(const char *url, const char *ip,
   char err[256];
   int truncated;
   char *out = get_url(url, err, sizeof err, &truncated);
-  if (out) fail("forbidden URL returned content", url);
-  if (fake.performs != expect_perform) fail("unexpected URL request count", url);
-  if (fake.connected) fail("forbidden address obtained a socket", url);
+  if (out) fail("forbidden URL returned content", ip);
+  if (fake.performs != expect_perform) fail("unexpected URL request count", ip);
+  if (fake.connected) fail("forbidden address obtained a socket", ip);
 }
 
 static void expect_public_url(const char *url, const char *ip) {
@@ -228,7 +228,7 @@ static void test_url_policy(void) {
     "192.168.1.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
     "224.0.0.1", "255.255.255.255", "::", "::1", "::ffff:127.0.0.1",
     "fc00::1", "fd00:ec2::254", "fe80::1", "ff02::1",
-    "2001:db8::1", "2002:7f00:1::1"
+    "2001:db8::1", "2002:7f00:1::1", "3fff::1"
   };
   for (size_t i = 0; i < sizeof denied / sizeof denied[0]; i++)
     expect_url_rejected("http://target.test/", denied[i], 1);

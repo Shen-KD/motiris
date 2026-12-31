@@ -61,6 +61,8 @@ static int forbidden_v6(const struct in6_addr *addr) {
   if ((s[0] & 0xe0) != 0x20) return 1;
   if (s[0] == 0x20 && s[1] == 0x02) return 1; /* 6to4 embeds IPv4. */
   if (s[0] == 0x3f && s[1] == 0xfe) return 1;  /* deprecated 6bone. */
+  if (s[0] == 0x3f && s[1] == 0xff && (s[2] & 0xf0) == 0)
+    return 1;                                    /* 3fff::/20 documentation. */
   if (s[0] == 0x20 && s[1] == 0x01) {
     if (s[2] == 0 && s[3] == 0) return 1;      /* Teredo embeds IPv4. */
     if (s[2] == 0 && (s[3] & 0xf0) == 0x10) return 1; /* ORCHID. */
