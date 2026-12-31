@@ -108,7 +108,7 @@ static char *call_set(const char *key, const char *value) {
   cJSON_Delete(args);
   if (!json) die("print set arguments");
   char *result = mem_set_call(json, NULL);
-  free(json);
+  cJSON_free(json);
   if (!result) die("memory_set returned NULL");
   return result;
 }
@@ -128,7 +128,7 @@ static char *call_get(const char *key) {
   cJSON_Delete(args);
   if (!json) die("print get arguments");
   char *result = mem_get_call(json, NULL);
-  free(json);
+  cJSON_free(json);
   if (!result) die("memory_get returned NULL");
   return result;
 }

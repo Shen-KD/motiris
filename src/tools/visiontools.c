@@ -32,7 +32,7 @@ static char *err_json(const char *msg) {
   cJSON *e = cJSON_CreateObject();
   if (!e) return NULL;
   cJSON_AddStringToObject(e, "error", msg);
-  char *s = cJSON_PrintUnformatted(e);
+  char *s = motiris_json_print_malloc(e);
   cJSON_Delete(e);
   return s;
 }
@@ -232,7 +232,7 @@ static char *build_vision_request(const char *model, const char *question,
   if (!ref) goto fail;
   cJSON_AddItemToObject(url, "url", ref);
 
-  char *body = cJSON_PrintUnformatted(req);
+  char *body = motiris_json_print_malloc(req);
   cJSON_Delete(req);
   return body;
 fail:
@@ -484,7 +484,7 @@ static char *vision_call(const char *args_json, void *ud) {
   cJSON_AddStringToObject(result, "description", copy);
   cJSON_AddBoolToObject(result, "truncated", dlen > kept);
   cJSON_AddNumberToObject(result, "input_bytes", (double)raw_len);
-  char *printed = cJSON_PrintUnformatted(result);
+  char *printed = motiris_json_print_malloc(result);
   cJSON_Delete(result);
   cJSON_Delete(j);
   free(copy);

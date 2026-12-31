@@ -19,7 +19,7 @@
 static char *err_json(const char *msg) {
   cJSON *e = cJSON_CreateObject();
   cJSON_AddStringToObject(e, "error", msg);
-  char *s = cJSON_PrintUnformatted(e);
+  char *s = motiris_json_print_malloc(e);
   cJSON_Delete(e);
   return s;
 }
@@ -178,7 +178,7 @@ static char *web_fetch_call(const char *args_json, void *ud) {
   cJSON_AddBoolToObject(r, "truncated", truncated);
   free(raw);
   cJSON_Delete(args);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }
@@ -311,7 +311,7 @@ static char *web_search_call(const char *args_json, void *ud) {
   cJSON_AddItemToObject(r, "results", results);
   cJSON_AddNumberToObject(r, "count", (double)count);
   cJSON_AddBoolToObject(r, "truncated", truncated);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }

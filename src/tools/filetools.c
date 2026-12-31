@@ -78,7 +78,7 @@ static char *resolve_read(const char *path, char *errbuf, size_t errlen,
 static char *err_json(const char *msg) {
   cJSON *e = cJSON_CreateObject();
   cJSON_AddStringToObject(e, "error", msg);
-  char *s = cJSON_PrintUnformatted(e);
+  char *s = motiris_json_print_malloc(e);
   cJSON_Delete(e);
   return s;
 }
@@ -216,7 +216,7 @@ static char *read_file_call(const char *args_json, void *ud) {
   cJSON *r = cJSON_CreateObject();
   cJSON_AddStringToObject(r, "content", buf);
   free(buf);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }
@@ -503,7 +503,7 @@ static char *search_call(const char *args_json, void *ud) {
   cJSON_AddBoolToObject(r, "truncated", sc.truncated);
   cJSON_AddStringToObject(r, "symlink_policy", "skip");
   if (sc.error[0]) cJSON_AddStringToObject(r, "error", sc.error);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }
@@ -538,7 +538,7 @@ static char *write_call(const char *args_json, void *ud) {
 
   cJSON *r = cJSON_CreateObject();
   cJSON_AddStringToObject(r, "ok", "written");
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }
@@ -613,7 +613,7 @@ static char *patch_call(const char *args_json, void *ud) {
 
   cJSON *r = cJSON_CreateObject();
   cJSON_AddBoolToObject(r, "replaced", replaced);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }

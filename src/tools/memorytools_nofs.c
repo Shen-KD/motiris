@@ -10,7 +10,7 @@ static char *unavailable(const char *args_json, void *ud) {
   if (!r) return NULL;
   cJSON_AddStringToObject(r, "error",
       "memory tools unavailable: built without filesystem support");
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }
