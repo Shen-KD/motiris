@@ -186,7 +186,7 @@ static CURLcode set_protocol_policy(CURL *c, CURLoption option,
 
 static int set_protocol_policies(CURL *c) {
   return (set_protocol_policy(c, CURLOPT_PROTOCOLS_STR,
-                              CURLOPT_PROTOCOLS) == CURLE_OK) &
+                              CURLOPT_PROTOCOLS) == CURLE_OK) &&
          (set_protocol_policy(c, CURLOPT_REDIR_PROTOCOLS_STR,
                               CURLOPT_REDIR_PROTOCOLS) == CURLE_OK);
 }
