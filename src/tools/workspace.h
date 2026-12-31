@@ -23,47 +23,48 @@ static int motiris_workspace_open(const char *root, const char *path,
   }
   while (rn > 1 && root[rn - 1] == '/') rn--;
 
-  const char *rel = path;
-  if (path[0] == '/') {
-    char absolute[PATH_MAX], normalized[PATH_MAX];
-    if (root[0] == '/') {
-      snprintf(absolute, sizeof absolute, "%s", root);
-    } else {
-      char cwd[PATH_MAX];
-      if (!getcwd(cwd, sizeof cwd)) return -1;
-      int n = snprintf(absolute, sizeof absolute, "%s/%s", cwd, root);
-      if (n < 0 || (size_t)n >= sizeof absolute) {
+  char absolute[PATH_MAX], normalized[PATH_MAX];
+  if (root[0] == '/') {
+    snprintf(absolute, sizeof absolute, "%s", root);
+  } else {
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof cwd)) return -1;
+    int n = snprintf(absolute, sizeof absolute, "%s/%s", cwd, root);
+    if (n < 0 || (size_t)n >= sizeof absolute) {
+      errno = ENAMETOOLONG;
+      return -1;
+    }
+  }
+
+  /* Authorize and traverse the same lexical root, starting from a fixed fd. */
+  normalized[0] = '/';
+  size_t out = 1;
+  const char *part = absolute;
+  while (*part) {
+    while (*part == '/') part++;
+    if (!*part) break;
+    const char *slash = strchr(part, '/');
+    size_t n = slash ? (size_t)(slash - part) : strlen(part);
+    if (n == 2 && part[0] == '.' && part[1] == '.') {
+      while (out > 1 && normalized[out - 1] != '/') out--;
+      if (out > 1) out--;
+    } else if (n != 1 || part[0] != '.') {
+      size_t extra = n + (out > 1);
+      if (out + extra >= sizeof normalized) {
         errno = ENAMETOOLONG;
         return -1;
       }
+      if (out > 1) normalized[out++] = '/';
+      memcpy(normalized + out, part, n);
+      out += n;
     }
+    part = slash ? slash + 1 : part + n;
+  }
+  normalized[out] = '\0';
+  rn = out;
 
-    /* Compare absolute inputs with a lexical root, never a realpath result. */
-    normalized[0] = '/';
-    size_t out = 1;
-    const char *part = absolute;
-    while (*part) {
-      while (*part == '/') part++;
-      if (!*part) break;
-      const char *slash = strchr(part, '/');
-      size_t n = slash ? (size_t)(slash - part) : strlen(part);
-      if (n == 2 && part[0] == '.' && part[1] == '.') {
-        while (out > 1 && normalized[out - 1] != '/') out--;
-        if (out > 1) out--;
-      } else if (n != 1 || part[0] != '.') {
-        size_t extra = n + (out > 1);
-        if (out + extra >= sizeof normalized) {
-          errno = ENAMETOOLONG;
-          return -1;
-        }
-        if (out > 1) normalized[out++] = '/';
-        memcpy(normalized + out, part, n);
-        out += n;
-      }
-      part = slash ? slash + 1 : part + n;
-    }
-    normalized[out] = '\0';
-    rn = out;
+  const char *rel = path;
+  if (path[0] == '/') {
     if ((rn == 1 ? path[0] != '/'
                  : strncmp(path, normalized, rn) ||
                    (path[rn] && path[rn] != '/'))) {
@@ -74,11 +75,10 @@ static int motiris_workspace_open(const char *root, const char *path,
     while (*rel == '/') rel++;
   }
 
-  int fd = open(root[0] == '/' ? "/" : ".",
-                O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  int fd = open("/", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return -1;
   {
-    const char *part = root;
+    const char *part = normalized;
     while (*part) {
       while (*part == '/') part++;
       if (!*part) break;

@@ -64,6 +64,15 @@ static void *filetools_test_malloc(size_t size);
 
 static void race_replace(const char *path) {
   if (!race_kind) return;
+  if (race_kind == 5) {
+    if (strcmp(path, "..")) return;
+    race_kind = 0;
+    if (rename(race_target, race_backup)) {
+      perror("root pivot rename hook");
+      exit(1);
+    }
+    return;
+  }
   const char *leaf = strrchr(path, '/');
   leaf = leaf ? leaf + 1 : path;
   if ((race_kind == 1 && strcmp(leaf, "victim.txt")) ||
@@ -526,6 +535,50 @@ static void check_root_ancestor_race(const char *ws) {
   if (rmdir(path) || rmdir(outside)) die("clean root ancestor outside");
 }
 
+static void check_root_pivot_race(const char *ws, int relative) {
+  static const char sentinel[] = "OUTSIDE-ROOT-PIVOT";
+  char base[] = "/tmp/motiris-root-pivot-XXXXXX";
+  if (!mkdtemp(base)) die("mkdtemp root pivot");
+  char cwd[PATH_MAX], a[PATH_MAX - 16], b[PATH_MAX - 16];
+  char root[PATH_MAX], input[PATH_MAX], path[PATH_MAX];
+  if (!getcwd(cwd, sizeof cwd)) die("save root pivot cwd");
+  snprintf(a, sizeof a, "%s/A", base);
+  snprintf(b, sizeof b, "%s/B", base);
+  snprintf(path, sizeof path, "%s/pivot", a);
+  if (mkdir(a, 0700) || mkdir(b, 0700) || mkdir(path, 0700))
+    die("mkdir root pivot directories");
+  snprintf(input, sizeof input, "%s/target", a);
+  write_raw(input, "INSIDE", 6);
+  snprintf(path, sizeof path, "%s/target", b);
+  write_raw(path, sentinel, sizeof(sentinel) - 1);
+
+  if (relative) {
+    if (chdir(base)) die("enter root pivot base");
+    snprintf(root, sizeof root, "A/pivot/..");
+  } else {
+    snprintf(root, sizeof root, "%s/pivot/..", a);
+  }
+  if (setenv("MOTIRIS_WORKSPACE", root, 1)) die("set pivot workspace");
+  snprintf(race_target, sizeof race_target, "%s/pivot", a);
+  snprintf(race_backup, sizeof race_backup, "%s/pivot", b);
+  race_kind = 5;
+  char *result = call_read(input);
+  int moved = !race_kind;
+  race_kind = 0;
+  if (chdir(cwd)) die("restore root pivot cwd");
+  if (setenv("MOTIRIS_WORKSPACE", ws, 1)) die("restore pivot workspace");
+  if (strstr(result, sentinel)) die("root pivot rename escaped normalized root");
+  expect_read_content(result, "INSIDE");
+  free(result);
+
+  if (unlink(input)) die("clean root pivot input");
+  snprintf(path, sizeof path, "%s/target", b);
+  if (unlink(path)) die("clean root pivot sentinel");
+  snprintf(path, sizeof path, "%s/pivot", moved ? b : a);
+  if (rmdir(path) || rmdir(a) || rmdir(b) || rmdir(base))
+    die("clean root pivot directories");
+}
+
 static void check_skill_parent_race(void) {
   static const char sentinel[] = "OUTSIDE-SKILL-DIRECTORY";
   char base[] = "/tmp/motiris-skill-index-XXXXXX";
@@ -747,6 +800,8 @@ int main(void) {
   check_read_race(ws, 1);
   check_read_race(ws, 2);
   check_root_ancestor_race(ws);
+  check_root_pivot_race(ws, 1);
+  check_root_pivot_race(ws, 0);
   check_skill_parent_race();
   write_raw(victim, original, sizeof(original) - 1);
   check_root_path_forms(ws, victim, original);
