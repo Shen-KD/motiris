@@ -27,8 +27,10 @@ static int fail_malloc_after = -1;
 static int guard_enabled = 1;
 static int race_kind;
 static char race_target[PATH_MAX];
-static char race_backup[PATH_MAX];
-static char race_outside[PATH_MAX];
+static char race_backup[PATH_MAX + 64];
+static char race_outside[PATH_MAX + 64];
+static char race_open[PATH_MAX + 64];
+static char skill_file[PATH_MAX];
 
 static int filetools_test_open(const char *path, int flags, ...);
 static int filetools_test_openat(int dirfd, const char *path, int flags, ...);
@@ -65,7 +67,10 @@ static void race_replace(const char *path) {
   const char *leaf = strrchr(path, '/');
   leaf = leaf ? leaf + 1 : path;
   if ((race_kind == 1 && strcmp(leaf, "victim.txt")) ||
-      (race_kind == 2 && strcmp(leaf, "dir"))) return;
+      (race_kind == 2 && strcmp(leaf, "dir")) ||
+      (race_kind == 3 && strcmp(path, race_open) && strcmp(leaf, "parent")) ||
+      (race_kind == 4 && strcmp(leaf, "SKILL.md")))
+    return;
   race_kind = 0;
   if (rename(race_target, race_backup) ||
       symlink(race_outside, race_target)) {
@@ -196,8 +201,7 @@ int motiris_workspace_guard_enabled(const MotirisAgent *a) {
 }
 
 int motiris_skill_file_readable(const char *canonical_path) {
-  (void)canonical_path;
-  return 0; /* this unit exercises ordinary workspace paths only */
+  return skill_file[0] && !strcmp(canonical_path, skill_file);
 }
 
 static void die(const char *message) {
@@ -216,6 +220,19 @@ static void reset_faults(void) {
   fail_rename_once = 0;
   short_read_state = 0;
   fail_malloc_after = -1;
+}
+
+static char *call_read(const char *path) {
+  cJSON *args = cJSON_CreateObject();
+  if (!args || !cJSON_AddStringToObject(args, "path", path))
+    die("allocate read arguments");
+  char *json = cJSON_PrintUnformatted(args);
+  cJSON_Delete(args);
+  if (!json) die("print read arguments");
+  char *result = read_file_call(json, NULL);
+  free(json);
+  if (!result) die("read_file returned NULL");
+  return result;
 }
 
 static char *call_write(const char *path, const char *content) {
@@ -465,6 +482,104 @@ static void check_read_race(const char *ws, int kind) {
   if (rmdir(outside)) die("rmdir outside");
 }
 
+static void check_root_ancestor_race(const char *ws) {
+  static const char sentinel[] = "OUTSIDE-ROOT-ANCESTOR";
+  char outside[] = "/tmp/motiris-root-ancestor-XXXXXX";
+  if (!mkdtemp(outside)) die("mkdtemp root ancestor outside");
+  char parent[PATH_MAX], root[PATH_MAX + 16], path[PATH_MAX + 64];
+  snprintf(parent, sizeof parent, "%s/parent", ws);
+  snprintf(root, sizeof root, "%s/workspace", parent);
+  if (mkdir(parent, 0700) || mkdir(root, 0700)) die("mkdir nested workspace");
+  snprintf(path, sizeof path, "%s/victim.txt", root);
+  write_raw(path, "INSIDE", 6);
+  snprintf(path, sizeof path, "%s/workspace", outside);
+  if (mkdir(path, 0700)) die("mkdir replacement workspace");
+  snprintf(path, sizeof path, "%s/workspace/victim.txt", outside);
+  write_raw(path, sentinel, sizeof(sentinel) - 1);
+
+  snprintf(race_target, sizeof race_target, "%s", parent);
+  snprintf(race_backup, sizeof race_backup, "%s.old", parent);
+  snprintf(race_outside, sizeof race_outside, "%s", outside);
+  snprintf(race_open, sizeof race_open, "%s", root);
+  race_kind = 3;
+  if (setenv("MOTIRIS_WORKSPACE", root, 1)) die("set nested workspace");
+  char *result = read_file_call("{\"path\":\"victim.txt\"}", NULL);
+  if (race_kind) die("root ancestor replacement did not run");
+  if (setenv("MOTIRIS_WORKSPACE", ws, 1)) die("restore root workspace");
+  if (strstr(result, sentinel)) die("root ancestor replacement leaked sentinel");
+  cJSON *json = cJSON_Parse(result);
+  cJSON *content = cJSON_GetObjectItemCaseSensitive(json, "content");
+  if (content) expect_read_content(result, "INSIDE");
+  else expect_error(result);
+  cJSON_Delete(json);
+  free(result);
+
+  snprintf(path, sizeof path, "%s.old/workspace/victim.txt", parent);
+  if (unlink(path)) die("clean original root file");
+  snprintf(path, sizeof path, "%s.old/workspace", parent);
+  if (rmdir(path)) die("clean original root");
+  snprintf(path, sizeof path, "%s.old", parent);
+  if (rmdir(path) || unlink(parent)) die("clean replaced root ancestor");
+  snprintf(path, sizeof path, "%s/workspace/victim.txt", outside);
+  if (unlink(path)) die("clean root ancestor sentinel");
+  snprintf(path, sizeof path, "%s/workspace", outside);
+  if (rmdir(path) || rmdir(outside)) die("clean root ancestor outside");
+}
+
+static void check_skill_parent_race(void) {
+  static const char sentinel[] = "OUTSIDE-SKILL-DIRECTORY";
+  char base[] = "/tmp/motiris-skill-index-XXXXXX";
+  char replacement[] = "/tmp/motiris-skill-replacement-XXXXXX";
+  if (!mkdtemp(base) || !mkdtemp(replacement)) die("mkdtemp skill race");
+  char path[PATH_MAX], indexed[PATH_MAX], sentinel_path[PATH_MAX];
+  snprintf(path, sizeof path, "%s/config", base);
+  if (mkdir(path, 0700)) die("mkdir skill config");
+  snprintf(path, sizeof path, "%s/config/skills", base);
+  if (mkdir(path, 0700)) die("mkdir skill index");
+  snprintf(path, sizeof path, "%s/config/skills/demo", base);
+  if (mkdir(path, 0700)) die("mkdir indexed skill");
+  snprintf(indexed, sizeof indexed, "%s/config/skills/demo/SKILL.md", base);
+  write_raw(indexed, "INDEXED-SKILL", 13);
+  snprintf(path, sizeof path, "%s/skills", replacement);
+  if (mkdir(path, 0700)) die("mkdir replacement skills");
+  snprintf(path, sizeof path, "%s/skills/demo", replacement);
+  if (mkdir(path, 0700)) die("mkdir replacement skill");
+  snprintf(sentinel_path, sizeof sentinel_path, "%s/skills/demo/SKILL.md",
+           replacement);
+  write_raw(sentinel_path, sentinel, sizeof(sentinel) - 1);
+
+  snprintf(skill_file, sizeof skill_file, "%s", indexed);
+  snprintf(race_target, sizeof race_target, "%s/config", base);
+  snprintf(race_backup, sizeof race_backup, "%s/config.old", base);
+  snprintf(race_outside, sizeof race_outside, "%s", replacement);
+  race_kind = 4;
+  char *result = call_read(indexed);
+  if (race_kind) die("skill parent replacement did not run");
+  if (strstr(result, sentinel)) die("skill parent replacement leaked sentinel");
+  expect_read_content(result, "INDEXED-SKILL");
+  free(result);
+  result = call_read(sentinel_path);
+  expect_error(result); /* the replacement file is not in the Skill whitelist */
+  free(result);
+  skill_file[0] = '\0';
+
+  snprintf(path, sizeof path, "%s/config.old/skills/demo/SKILL.md", base);
+  if (unlink(path)) die("clean indexed skill file");
+  snprintf(path, sizeof path, "%s/config.old/skills/demo", base);
+  if (rmdir(path)) die("clean indexed skill directory");
+  snprintf(path, sizeof path, "%s/config.old/skills", base);
+  if (rmdir(path)) die("clean indexed skills directory");
+  snprintf(path, sizeof path, "%s/config.old", base);
+  if (rmdir(path)) die("clean indexed config directory");
+  snprintf(path, sizeof path, "%s/config", base);
+  if (unlink(path) || rmdir(base)) die("clean replaced skill parent");
+  if (unlink(sentinel_path)) die("clean skill sentinel");
+  snprintf(path, sizeof path, "%s/skills/demo", replacement);
+  if (rmdir(path)) die("clean replacement skill directory");
+  snprintf(path, sizeof path, "%s/skills", replacement);
+  if (rmdir(path) || rmdir(replacement)) die("clean replacement skills");
+}
+
 static void check_read_boundaries(const char *victim, const char *original) {
   if (setenv("MOTIRIS_WORKSPACE", "/", 1)) die("set root workspace");
   char args[PATH_MAX + 32];
@@ -566,6 +681,8 @@ int main(void) {
   check_malformed(victim, original);
   check_read_race(ws, 1);
   check_read_race(ws, 2);
+  check_root_ancestor_race(ws);
+  check_skill_parent_race();
   write_raw(victim, original, sizeof(original) - 1);
   check_read_churn(ws);
   check_read_boundaries(victim, original);

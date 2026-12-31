@@ -34,9 +34,28 @@ static int motiris_workspace_open(const char *root, const char *path,
     while (*rel == '/') rel++;
   }
 
-  int fd = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC |
-                      O_NONBLOCK);
+  int fd = open(root[0] == '/' ? "/" : root,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) return -1;
+  if (root[0] == '/') {
+    const char *part = root;
+    while (*part) {
+      while (*part == '/') part++;
+      if (!*part) break;
+      const char *slash = strchr(part, '/');
+      size_t n = slash ? (size_t)(slash - part) : strlen(part);
+      if (n > NAME_MAX) { close(fd); errno = ENAMETOOLONG; return -1; }
+      char component[NAME_MAX + 1];
+      memcpy(component, part, n);
+      component[n] = '\0';
+      int next = openat(fd, component,
+          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+      if (next < 0) { close(fd); return -1; }
+      close(fd);
+      fd = next;
+      part = slash ? slash + 1 : part + n;
+    }
+  }
   if (!*rel) return fd;
 
   while (*rel) {

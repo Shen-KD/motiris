@@ -219,7 +219,8 @@ static char *read_file_call(const char *args_json, void *ud) {
     if (fd < 0 && errno == EACCES && path[0] == '/') {
       abs = realpath(path, NULL);
       if (abs && !motiris_skill_file_readable(abs)) { free(abs); abs = NULL; }
-      if (abs) fd = open(abs, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+      if (abs) fd = motiris_workspace_open("/", abs,
+          O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
       else snprintf(errb, sizeof errb, "path outside workspace");
     }
   } else {
