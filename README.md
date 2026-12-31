@@ -424,10 +424,14 @@ and `new`. Direct handler fault-injection tests run in tools and sanitizer CI.
 
 Knowledge & delegation tools:
 
-- `web_fetch(url)` — libcurl GET, HTML stripped to text; retains at most
-  64 KiB, drains/discards excess bytes and reports `"truncated": true`
+- `web_fetch(url)` — libcurl GET, HTML stripped to text. Only direct HTTP(S)
+  URLs are allowed (environment proxies are disabled); every initial, DNS and
+  redirect connection rejects non-public addresses before connecting, with at
+  most five redirects. The response retains at most 64 KiB, then aborts the
+  transfer and reports `"truncated": true`. Only that expected callback abort
+  is a usable truncation; other network and HTTP failures return an error
 - `web_search(query)` — DuckDuckGo lite (keyless), titles+links; uses the
-  same 64 KiB response cap and truncation flag. Malformed or incomplete result
+  same URL policy, 64 KiB download cap and truncation flag. Malformed or incomplete result
   rows are skipped. At most 10 results are returned; links and titles retain
   bounded prefixes of at most 511 and 200 bytes respectively
 - `memory_set(key, value)` / `memory_get(key?)` — persistent JSON memory
