@@ -580,19 +580,48 @@ static char *libcurl_send_stream(const char *url, const char *auth,
 }
 
 /* ---------------- curl child backend ---------------- */
-static const char *find_curl(void) {
+/* Resolve PATH before fork so the child can use plain execve. */
+static char *find_curl(void) {
   const char *c = getenv("MOTIRIS_CURL");
-  return (c && *c) ? c : "curl";
+  const char *curl = (c && *c) ? c : "curl";
+  if (strchr(curl, '/')) return strdup(curl);
+  const char *path = getenv("PATH");
+  if (!path) path = "/usr/local/bin:/usr/bin:/bin";
+  size_t curl_len = strlen(curl);
+  const char *dir = path;
+  for (;;) {
+    const char *colon = strchr(dir, ':');
+    size_t dir_len = colon ? (size_t)(colon - dir) : strlen(dir);
+    size_t length = (dir_len ? dir_len : 1) + curl_len + 2;
+    char *candidate = malloc(length);
+    if (!candidate) return NULL;
+    char *p = candidate;
+    if (dir_len) {
+      memcpy(p, dir, dir_len);
+      p += dir_len;
+    } else {
+      *p++ = '.';
+    }
+    *p++ = '/';
+    memcpy(p, curl, curl_len + 1);
+    if (!access(candidate, X_OK)) return candidate;
+    free(candidate);
+    if (!colon) break;
+    dir = colon + 1;
+  }
+  return NULL;
 }
 
 extern char **environ;
 
 /* Build before fork: no allocation or environment mutation in the child.
- * Remove every value containing this request's key, regardless of its name. */
+ * Long secrets are scrubbed wherever embedded; short ones require exact matches
+ * so a one-byte credential cannot destroy PATH or other functional state. */
 static char **curl_child_env(const char *auth) {
   static const char prefix[] = "Authorization: Bearer ";
   const char *secret = auth && !strncmp(auth, prefix, sizeof prefix - 1)
       ? auth + sizeof prefix - 1 : NULL;
+  size_t secret_len = secret ? strlen(secret) : 0;
   size_t count = 0;
   while (environ[count]) count++;
   char **child = malloc((count + 1) * sizeof *child);
@@ -600,7 +629,10 @@ static char **curl_child_env(const char *auth) {
   size_t kept = 0;
   for (size_t i = 0; i < count; i++) {
     const char *equals = strchr(environ[i], '=');
-    if (secret && *secret && equals && strstr(equals + 1, secret)) continue;
+    if (secret_len && equals &&
+        (secret_len >= 8 ? strstr(equals + 1, secret) != NULL
+                         : strcmp(equals + 1, secret) == 0))
+      continue;
     child[kept++] = environ[i];
   }
   child[kept] = NULL;
@@ -813,18 +845,48 @@ static char *spawn_curl(const char *url, const char *auth,
     return NULL;
   }
 
+  char *curl = find_curl();
+  if (!curl) {
+    close(inpipe[0]); close(inpipe[1]);
+    close(outpipe[0]); close(outpipe[1]);
+    if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
+    free(child_env);
+    free(config);
+    if (err) *err = strdup("curl executable setup failed");
+    return NULL;
+  }
+
+  /* Everything except descriptor setup and execve is prepared before fork. */
+  char config_path[64] = "";
+  if (cfgpipe[0] >= 0)
+    snprintf(config_path, sizeof config_path, "/dev/fd/%d", cfgpipe[0]);
+  char *argv[24];
+  int ai = 0;
+  argv[ai++] = curl;
+  argv[ai++] = "-sS"; argv[ai++] = "-L";
+  argv[ai++] = "--max-time"; argv[ai++] = "120";
+  argv[ai++] = "-X"; argv[ai++] = "POST"; argv[ai++] = (char *)url;
+  argv[ai++] = "-H"; argv[ai++] = "Content-Type: application/json";
+  argv[ai++] = "-H"; argv[ai++] = "Accept: application/json";
+  if (auth) { argv[ai++] = "--config"; argv[ai++] = config_path; }
+  argv[ai++] = "--data-binary"; argv[ai++] = "@-";
+  argv[ai++] = "--write-out";
+  argv[ai++] = "\n__MOTIRIS_HTTP_STATUS__:%{http_code}";
+  argv[ai] = NULL;
+
   pid_t pid = fork();
   if (pid < 0) {
     close(inpipe[0]); close(inpipe[1]);
     close(outpipe[0]); close(outpipe[1]);
     if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
+    free(curl);
     free(child_env);
     free(config);
     if (err) *err = strdup("curl fork failed");
     return NULL;
   }
 
-  if (pid == 0) { /* child */
+  if (pid == 0) { /* child: async-signal-safe operations only */
     dup2(inpipe[0], 0);
     dup2(outpipe[1], 1);
     close(inpipe[0]); close(inpipe[1]);
@@ -835,28 +897,12 @@ static char *spawn_curl(const char *url, const char *auth,
       if (flags < 0 || fcntl(cfgpipe[0], F_SETFD, flags & ~FD_CLOEXEC) < 0)
         _exit(127);
     }
-    char config_path[64] = "";
-    if (cfgpipe[0] >= 0)
-      snprintf(config_path, sizeof config_path, "/dev/fd/%d", cfgpipe[0]);
     /* The authenticated header is read from a dedicated inherited fd. */
-    const char *curl = find_curl();
-    char *argv[24];
-    int ai = 0;
-    argv[ai++] = (char *)curl;
-    argv[ai++] = "-sS"; argv[ai++] = "-L";
-    argv[ai++] = "--max-time"; argv[ai++] = "120";
-    argv[ai++] = "-X"; argv[ai++] = "POST"; argv[ai++] = (char *)url;
-    argv[ai++] = "-H"; argv[ai++] = "Content-Type: application/json";
-    argv[ai++] = "-H"; argv[ai++] = "Accept: application/json";
-    if (auth) { argv[ai++] = "--config"; argv[ai++] = config_path; }
-    argv[ai++] = "--data-binary"; argv[ai++] = "@-";
-    argv[ai++] = "--write-out";
-    argv[ai++] = "\n__MOTIRIS_HTTP_STATUS__:%{http_code}";
-    argv[ai] = NULL;
-    execvpe(curl, argv, child_env);
+    execve(curl, argv, child_env);
     _exit(127);
   }
 
+  free(curl);
   free(child_env);
   close(inpipe[0]);
   close(outpipe[1]);

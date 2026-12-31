@@ -236,6 +236,73 @@ sys.stdout.buffer.write(body + b"\\n__MOTIRIS_HTTP_STATUS__:200")
         raise AssertionError("; ".join(failures))
 
 
+def check_async_safe_child(provider, env, root):
+    """Reject non-async-signal-safe curl setup calls after fork."""
+    source = root / "async_probe.c"
+    library = root / "async_probe.so"
+    report = root / "async-probe.txt"
+    source.write_text(r'''#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static int after_fork, report_fd = -1;
+static int (*real_execvpe)(const char *, char *const [], char *const []);
+static pid_t (*real_fork)(void);
+
+static void mark(const char *text, size_t length) {
+  if (after_fork && report_fd >= 0) {
+    ssize_t written = write(report_fd, text, length);
+    (void)written;
+  }
+}
+
+__attribute__((constructor)) static void init(void) {
+  real_execvpe = dlsym(RTLD_NEXT, "execvpe");
+  real_fork = dlsym(RTLD_NEXT, "fork");
+  const char *path = getenv("SPAWN_UNSAFE_REPORT");
+  if (path) report_fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+}
+
+int execvpe(const char *file, char *const argv[], char *const envp[]) {
+  mark("execvpe\n", 8);
+  return real_execvpe(file, argv, envp);
+}
+
+pid_t fork(void) {
+  pid_t result = real_fork();
+  if (!result) after_fork = 1;
+  return result;
+}
+''')
+    build = subprocess.run([
+        "cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-o", str(library), str(source), "-ldl",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if build.returncode:
+        raise AssertionError("could not build async-safety probe:\n" + build.stderr)
+    preloads = []
+    linked = subprocess.run(["ldd", str(BINARY)], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    for line in linked.stdout.splitlines():
+        if "libasan.so" in line and "=>" in line:
+            preloads.append(line.split("=>", 1)[1].strip().split(" ", 1)[0])
+    preloads.append(str(library))
+    probe_env = env.copy()
+    probe_env.update({
+        "MOTIRIS_CURL": "curl",
+        "LD_PRELOAD": ":".join(preloads),
+        "SPAWN_UNSAFE_REPORT": str(report),
+    })
+    expect_ok(invoke(provider, probe_env))
+    unsafe = report.read_text() if report.exists() else ""
+    if unsafe:
+        raise AssertionError("unsafe calls after fork: " + repr(unsafe))
+
+
 def main():
     if not BINARY.is_file():
         raise AssertionError("build motiris before running spawned-curl tests")
@@ -260,6 +327,7 @@ def main():
                 raise AssertionError("real curl did not receive exactly one test credential")
 
             check_unrelated_exec_fds(provider, env, root)
+            check_async_safe_child(provider, env, root)
 
             # Observe exactly what the spawned process can see without printing the
             # recorded payload on failure. Only a synthetic canary is used.
@@ -317,8 +385,40 @@ sys.stdout.buffer.write(body + b"\\n__MOTIRIS_HTTP_STATUS__:200")
             if env_failures:
                 raise AssertionError("; ".join(env_failures))
 
+            # A short secret must not scrub unrelated values merely because they
+            # contain the same byte. Empty secrets disable filtering, while long
+            # secrets still scrub complete and embedded copies.
+            for label, secret in (("short", "a"), ("empty", ""), ("long", CANARY)):
+                if (root / "config.json").exists():
+                    (root / "config.json").unlink()
+                boundary_env = observed_env.copy()
+                boundary_env.update({
+                    "MOTIRIS_API_KEY": secret,
+                    "ISSUE_86_EXACT_SECRET": secret,
+                    "ISSUE_86_SECRET_COPY": "prefix-" + secret + "-suffix",
+                    "ISSUE_86_KEEP": "retain-me",
+                    "CURL_CA_BUNDLE": str(root / "ca-bundle-with-a"),
+                })
+                expect_ok(invoke(provider, boundary_env, key=None))
+                record = json.loads(trace.read_text())
+                values = record["env"].values()
+                if secret and any(value == secret for value in values):
+                    raise AssertionError(label + " exact secret copy reached child env")
+                if len(secret) >= 8 and any(secret in value for value in values):
+                    raise AssertionError(label + " embedded secret copy reached child env")
+                expected_copy = "prefix-" + secret + "-suffix"
+                if len(secret) < 8 and record["env"].get("ISSUE_86_SECRET_COPY") != expected_copy:
+                    raise AssertionError(label + " secret over-scrubbed an embedded copy")
+                for name in ("PATH", "HOME", "MOTIRIS_CURL", "SPAWN_TRACE",
+                             "CURL_CA_BUNDLE", "ISSUE_86_KEEP"):
+                    if record["env"].get(name) != boundary_env[name]:
+                        raise AssertionError(
+                            "%s secret removed functional environment %s" % (label, name))
+
             # Dedicated CR/LF rejection: the custom key is selected even though
             # MOTIRIS_API_KEY contains a valid canary, and no request may escape.
+            (root / "config.json").write_text(
+                json.dumps({"api_key_env": "ISSUE_86_PROVIDER_KEY"}))
             for line_break in ("\r", "\n"):
                 injected_env = observed_env.copy()
                 injected_env.update({
