@@ -128,27 +128,34 @@ static int compact_context(MotirisAgent *agent, size_t keep,
   if (!text) return -1;
   cJSON *summary = cJSON_CreateObject();
   cJSON *ack = cJSON_CreateObject();
-  if (summary && ack) {
-    cJSON_AddStringToObject(summary, "role", "user");
-    cJSON_AddStringToObject(summary, "content", text);
-    cJSON_AddStringToObject(ack, "role", "assistant");
-    cJSON_AddStringToObject(ack, "content", "[compact summary accepted]");
-  }
-  free(text);
-  if (!summary || !ack) {
+  if (!summary || !ack ||
+      !cJSON_AddStringToObject(summary, "role", "user") ||
+      !cJSON_AddStringToObject(summary, "content", text) ||
+      !cJSON_AddStringToObject(ack, "role", "assistant") ||
+      !cJSON_AddStringToObject(ack, "content", "[compact summary accepted]")) {
+    free(text);
     cJSON_Delete(summary);
     cJSON_Delete(ack);
     return -1;
   }
+  free(text);
 
-  /* All allocations succeeded. Array insertion only relinks nodes. */
-  for (int i = 0; i < cut; i++) {
-    cJSON *first = messages->child;
-    cJSON_DetachItemViaPointer(messages, first);
-    cJSON_Delete(first);
+  /* Link the complete exchange before discarding anything. These operations
+   * only relink nodes; a failed second link can still restore the old list. */
+  if (!cJSON_InsertItemInArray(messages, 0, summary)) {
+    cJSON_Delete(summary);
+    cJSON_Delete(ack);
+    return -1;
   }
-  (void)cJSON_InsertItemInArray(messages, 0, ack);
-  (void)cJSON_InsertItemInArray(messages, 0, summary);
+  if (!cJSON_InsertItemInArray(messages, 1, ack)) {
+    cJSON_Delete(cJSON_DetachItemViaPointer(messages, summary));
+    cJSON_Delete(ack);
+    return -1;
+  }
+  for (int i = 0; i < cut; i++) {
+    cJSON *old = cJSON_GetArrayItem(messages, 2);
+    cJSON_Delete(cJSON_DetachItemViaPointer(messages, old));
+  }
   return 1;
 }
 

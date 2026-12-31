@@ -111,6 +111,19 @@ plugins/context_compaction/context_compaction.so: plugins/context_compaction/con
 
 plugins: examples/hello_plugin.so plugins/context_compaction/context_compaction.so
 
+# Transactional OOM/insertion fault injection plus bounded-plugin integration.
+CONTEXT_COMPACTION_TEST_CFLAGS ?= -O1 -g -std=c11 -Wall -Wextra -Werror \
+	-fsanitize=address,undefined -fno-omit-frame-pointer
+
+test-context-compaction: motiris plugins tests/context_compaction_unit.c
+	@mkdir -p build
+	$(CC) $(CONTEXT_COMPACTION_TEST_CFLAGS) $(CPPFLAGS) \
+		-o build/context-compaction-unit tests/context_compaction_unit.c \
+		src/vendor/cJSON.c
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
+		UBSAN_OPTIONS=halt_on_error=1 ./build/context-compaction-unit
+	python3 tests/context_compaction.py
+
 test: motiris plugins
 	sh tests/smoke.sh
 
@@ -230,6 +243,7 @@ test-docker:
 clean:
 	rm -f motiris *.a build/memory-unit build/filetools-unit build/webtools-parser \
 		build/core-api-unit build/alloc_fail.so build/repl_drop_async_wake.so \
+		build/context-compaction-unit \
 		examples/hello_plugin.so plugins/context_compaction/context_compaction.so
 	rm -rf build/nofs
 	find src deps -name '*.o' -delete
@@ -237,6 +251,7 @@ clean:
 install: motiris
 	install -m 0755 motiris $(PREFIX)/bin/motiris
 
-.PHONY: test test-shell test-browser-subagent test-filetools test-memory \
-	test-webtools-parser test-vision test-tts test-core-nofs test-nofs \
+.PHONY: test test-context-compaction test-shell test-browser-subagent \
+	test-filetools test-memory test-webtools-parser test-vision test-tts \
+	test-core-nofs test-nofs \
 	test-persistence test-docker clean install plugins
