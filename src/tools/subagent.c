@@ -20,7 +20,7 @@
 static char *err_json(const char *msg) {
   cJSON *e = cJSON_CreateObject();
   cJSON_AddStringToObject(e, "error", msg);
-  char *s = cJSON_PrintUnformatted(e);
+  char *s = motiris_json_print_malloc(e);
   cJSON_Delete(e);
   return s;
 }
@@ -62,7 +62,7 @@ static char *subagent_call(const char *args_json, void *ud) {
   cJSON_AddBoolToObject(r, "truncated", child.truncated);
   if (child.error[0]) cJSON_AddStringToObject(r, "error", child.error);
   childproc_free(&child);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }

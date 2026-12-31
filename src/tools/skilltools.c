@@ -32,7 +32,7 @@ static int n_skills;
 static char *err_json(const char *msg) {
   cJSON *e = cJSON_CreateObject();
   cJSON_AddStringToObject(e, "error", msg);
-  char *s = cJSON_PrintUnformatted(e);
+  char *s = motiris_json_print_malloc(e);
   cJSON_Delete(e);
   return s;
 }
@@ -231,7 +231,7 @@ static char *skill_list_call(const char *args_json, void *ud) {
   }
   cJSON *r = cJSON_CreateObject();
   cJSON_AddItemToObject(r, "skills", arr);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }
@@ -249,7 +249,7 @@ static char *skill_load_call(const char *args_json, void *ud) {
   cJSON_AddStringToObject(r, "name", skill->name);
   cJSON_AddStringToObject(r, "content", skill->body);
   cJSON_Delete(args);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return s;
 }
@@ -368,7 +368,7 @@ static char *skill_patch_call(const char *args_json, void *ud) {
     cJSON_Delete(args);
     cJSON *r = cJSON_CreateObject();
     cJSON_AddBoolToObject(r, "replaced", 0);
-    char *out = cJSON_PrintUnformatted(r);
+    char *out = motiris_json_print_malloc(r);
     cJSON_Delete(r);
     return out;
   }
@@ -393,7 +393,7 @@ static char *skill_patch_call(const char *args_json, void *ud) {
   if (rc) return err_json("cannot write skill file");
   cJSON *r = cJSON_CreateObject();
   cJSON_AddBoolToObject(r, "replaced", 1);
-  char *out = cJSON_PrintUnformatted(r);
+  char *out = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return out;
 }
@@ -425,7 +425,7 @@ static char *skill_write_call(const char *args_json, void *ud) {
   cJSON_AddStringToObject(r, "ok", "written");
   cJSON_AddStringToObject(r, "name", skill->name);
   cJSON_AddNumberToObject(r, "skills", (double)n_skills);
-  char *out = cJSON_PrintUnformatted(r);
+  char *out = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   return out;
 }

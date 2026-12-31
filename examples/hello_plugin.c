@@ -25,7 +25,7 @@ static char *hello_call(const char *args_json, void *ud) {
   }
   cJSON *r = cJSON_CreateObject();
   cJSON_AddStringToObject(r, "greeting", name);
-  char *s = cJSON_PrintUnformatted(r);
+  char *s = motiris_json_print_malloc(r);
   cJSON_Delete(r);
   cJSON_Delete(args);
   return s;

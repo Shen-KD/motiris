@@ -180,6 +180,50 @@ static void reset_faults(void) {
   fail_malloc_after = -1;
 }
 
+static void expect_error_message(const char *result, const char *expected);
+
+#define HOOK_ALLOCATION_MAGIC 0x4d4f54495249534aUL
+typedef struct {
+  unsigned long magic;
+} HookAllocation;
+static int hook_allocations;
+static int hook_deallocations;
+static int hook_foreign_frees;
+
+static void *hook_malloc(size_t size) {
+  HookAllocation *allocation = malloc(sizeof(*allocation) + size);
+  if (!allocation) return NULL;
+  allocation->magic = HOOK_ALLOCATION_MAGIC;
+  hook_allocations++;
+  return allocation + 1;
+}
+
+static void hook_free(void *ptr) {
+  if (!ptr) return;
+  HookAllocation *allocation = (HookAllocation *)ptr - 1;
+  if (allocation->magic != HOOK_ALLOCATION_MAGIC) {
+    hook_foreign_frees++;
+    die("cJSON hook received a foreign allocation");
+  }
+  allocation->magic = 0;
+  hook_deallocations++;
+  free(allocation);
+}
+
+static void check_tool_result_ownership_with_hooks(void) {
+  cJSON_Hooks hooks = {hook_malloc, hook_free};
+  hook_allocations = 0;
+  hook_deallocations = 0;
+  hook_foreign_frees = 0;
+  cJSON_InitHooks(&hooks);
+  char *result = read_file_call("{}", NULL);
+  expect_error_message(result, "path required (string)");
+  cJSON_InitHooks(NULL); /* every cJSON tree is gone before restoring hooks */
+  if (!hook_allocations || !hook_deallocations || hook_foreign_frees)
+    die("custom cJSON hooks did not observe balanced owned allocations");
+  free(result); /* public tool results always belong to libc malloc */
+}
+
 static char *call_write(const char *path, const char *content) {
   cJSON *args = cJSON_CreateObject();
   if (!args || !cJSON_AddStringToObject(args, "path", path) ||
@@ -189,7 +233,7 @@ static char *call_write(const char *path, const char *content) {
   cJSON_Delete(args);
   if (!json) die("print write arguments");
   char *result = write_call(json, NULL);
-  free(json);
+  cJSON_free(json);
   if (!result) die("write_file returned NULL");
   return result;
 }
@@ -205,7 +249,7 @@ static char *call_patch(const char *path, const char *old_text,
   cJSON_Delete(args);
   if (!json) die("print patch arguments");
   char *result = patch_call(json, NULL);
-  free(json);
+  cJSON_free(json);
   if (!result) die("patch returned NULL");
   return result;
 }
@@ -502,6 +546,7 @@ int main(void) {
   if (unlink(victim)) die("unlink victim");
   free(victim);
   if (rmdir(ws)) die("rmdir workspace");
+  check_tool_result_ownership_with_hooks();
   puts("filetools-unit: malformed arguments, bounds and atomic failures passed");
   return 0;
 }
