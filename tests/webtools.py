@@ -207,21 +207,36 @@ def assert_error_not_truncation(label, result):
 
 
 def measure_4mib(binary, env, provider, web, tmp):
-    stats_count = len(web.response_stats)
+    # A previous response can finish publishing its statistics after the next
+    # measurement starts.  Its byte count must never be used for the 4 MiB case.
+    web.response_stats.append({
+        "path": "/disconnect",
+        "offered_bytes": 1024,
+        "server_bytes": FOUR_MIB,
+    })
+    query = {
+        "n": FOUR_MIB, "chunk": 16384, "pace_ms": 1,
+        "request_id": "measure-4mib-{}".format(time.time_ns()),
+        "stats_delay_ms": 100,
+    }
+    request_url = public_url(web, "/bytes", query)
+    parsed_request = urlparse(request_url)
+    request_path = parsed_request.path + "?" + parsed_request.query
     time_output = tmp / "webtools-4mib-time.txt"
     started = time.perf_counter()
-    result = run_fetch(
-        binary, env, provider,
-        public_url(web, "/bytes", {
-            "n": FOUR_MIB, "chunk": 16384, "pace_ms": 1,
-            "stats_delay_ms": 100,
-        }), time_output=time_output)
+    result = run_fetch(binary, env, provider, request_url,
+                       time_output=time_output)
     wall = time.perf_counter() - started
     deadline = time.monotonic() + 5
-    while len(web.response_stats) == stats_count and time.monotonic() < deadline:
-        time.sleep(0.001)
-    stats = web.response_stats[stats_count:]
-    assert len(stats) == 1, stats
+    stats = []
+    while not stats and time.monotonic() < deadline:
+        stats = [stat for stat in web.response_stats
+                 if stat["path"] == request_path]
+        if not stats:
+            time.sleep(0.001)
+    stats = [stat for stat in web.response_stats
+             if stat["path"] == request_path]
+    assert len(stats) == 1, (request_path, stats)
     peak_rss = None
     for line in time_output.read_text().splitlines():
         if line.startswith("max_rss_kib="):
