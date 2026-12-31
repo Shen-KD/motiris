@@ -5,6 +5,7 @@
  * resource/atomicity checks limit file access. Results are plain JSON.
  */
 #include "motiris.h"
+#include "workspace.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -83,13 +84,10 @@ static char *err_json(const char *msg) {
   return s;
 }
 
-/* Read one regular file without blocking on FIFOs or growing past MAX_FILE.
+/* Consume one opened file without blocking on FIFOs or growing past MAX_FILE.
  * The caller owns the returned buffer. All failures leave *length at zero. */
-static char *read_bounded(const char *path, size_t *length, const char **error) {
+static char *read_bounded_fd(int fd, size_t *length, const char **error) {
   *length = 0;
-  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-  if (fd < 0) { *error = "cannot open file"; return NULL; }
-
   struct stat st;
   if (fstat(fd, &st)) {
     close(fd);
@@ -134,6 +132,12 @@ static char *read_bounded(const char *path, size_t *length, const char **error) 
   buffer[used] = '\0';
   *length = used;
   return buffer;
+}
+
+static char *read_bounded(const char *path, size_t *length, const char **error) {
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) { *length = 0; *error = "cannot open file"; return NULL; }
+  return read_bounded_fd(fd, length, error);
 }
 
 /* Replace one existing regular file through a short, same-directory temporary
@@ -203,13 +207,35 @@ static char *read_file_call(const char *args_json, void *ud) {
       cJSON_GetObjectItemCaseSensitive(args, "path"));
   if (!path) { cJSON_Delete(args); return err_json("path required (string)"); }
   char errb[256] = {0};
-  char *abs = resolve_read(path, errb, sizeof errb, ud);
-  if (!abs) { cJSON_Delete(args); return err_json(errb); }
+  char *abs = NULL;
+  int fd = -1;
+  if (!ud || motiris_workspace_guard_enabled(ud)) {
+    char wd[PATH_MAX];
+    const char *ws = getenv("MOTIRIS_WORKSPACE");
+    if (!ws || !*ws) ws = getcwd(wd, sizeof wd) ? wd : NULL;
+    if (ws) fd = motiris_workspace_open(ws, path,
+        O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    /* Preserve the exact indexed-skill read exception outside the workspace. */
+    if (fd < 0 && errno == EACCES && path[0] == '/') {
+      abs = realpath(path, NULL);
+      if (abs && !motiris_skill_file_readable(abs)) { free(abs); abs = NULL; }
+      if (abs) fd = motiris_workspace_open("/", abs,
+          O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+      else snprintf(errb, sizeof errb, "path outside workspace");
+    }
+  } else {
+    abs = resolve_read(path, errb, sizeof errb, ud);
+    if (abs) fd = open(abs, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  }
+  if (fd < 0 && !errb[0])
+    snprintf(errb, sizeof errb, "%s", errno == ENAMETOOLONG ? "path too long" :
+             errno == EACCES ? "path outside workspace" : "cannot open file");
+  free(abs);
+  if (fd < 0) { cJSON_Delete(args); return err_json(errb); }
 
   const char *error = NULL;
   size_t len;
-  char *buf = read_bounded(abs, &len, &error);
-  free(abs);
+  char *buf = read_bounded_fd(fd, &len, &error);
   cJSON_Delete(args);
   if (!buf) return err_json(error);
 
