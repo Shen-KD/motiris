@@ -92,6 +92,7 @@ python3 tests/config_set.py
 python3 tests/config_env.py
 python3 tests/model_card_core.py
 python3 tests/install.py
+python3 -u tests/spawn_curl_security.py
 
 fi
 if test_in 8; then

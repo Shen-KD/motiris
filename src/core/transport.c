@@ -585,6 +585,28 @@ static const char *find_curl(void) {
   return (c && *c) ? c : "curl";
 }
 
+extern char **environ;
+
+/* Build before fork: no allocation or environment mutation in the child.
+ * Remove every value containing this request's key, regardless of its name. */
+static char **curl_child_env(const char *auth) {
+  static const char prefix[] = "Authorization: Bearer ";
+  const char *secret = auth && !strncmp(auth, prefix, sizeof prefix - 1)
+      ? auth + sizeof prefix - 1 : NULL;
+  size_t count = 0;
+  while (environ[count]) count++;
+  char **child = malloc((count + 1) * sizeof *child);
+  if (!child) return NULL;
+  size_t kept = 0;
+  for (size_t i = 0; i < count; i++) {
+    const char *equals = strchr(environ[i], '=');
+    if (secret && *secret && equals && strstr(equals + 1, secret)) continue;
+    child[kept++] = environ[i];
+  }
+  child[kept] = NULL;
+  return child;
+}
+
 static int64_t monotonic_ms(void) {
   struct timespec ts;
   if (clock_gettime(CLOCK_MONOTONIC, &ts)) return -1;
@@ -754,7 +776,7 @@ static char *spawn_curl(const char *url, const char *auth,
     }
     size_t length = strlen(auth) * 2 + sizeof "header = \"\"\n";
     config = malloc(length);
-    if (!config || pipe(cfgpipe)) {
+    if (!config || pipe2(cfgpipe, O_CLOEXEC)) {
       free(config);
       if (err) *err = strdup("curl config pipe setup failed");
       return NULL;
@@ -781,11 +803,22 @@ static char *spawn_curl(const char *url, const char *auth,
     return NULL;
   }
 
+  char **child_env = curl_child_env(auth);
+  if (!child_env) {
+    close(inpipe[0]); close(inpipe[1]);
+    close(outpipe[0]); close(outpipe[1]);
+    if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
+    free(config);
+    if (err) *err = strdup("curl environment setup failed");
+    return NULL;
+  }
+
   pid_t pid = fork();
   if (pid < 0) {
     close(inpipe[0]); close(inpipe[1]);
     close(outpipe[0]); close(outpipe[1]);
     if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
+    free(child_env);
     free(config);
     if (err) *err = strdup("curl fork failed");
     return NULL;
@@ -797,6 +830,11 @@ static char *spawn_curl(const char *url, const char *auth,
     close(inpipe[0]); close(inpipe[1]);
     close(outpipe[0]); close(outpipe[1]);
     if (cfgpipe[1] >= 0) close(cfgpipe[1]);
+    if (cfgpipe[0] >= 0) {
+      int flags = fcntl(cfgpipe[0], F_GETFD, 0);
+      if (flags < 0 || fcntl(cfgpipe[0], F_SETFD, flags & ~FD_CLOEXEC) < 0)
+        _exit(127);
+    }
     char config_path[64] = "";
     if (cfgpipe[0] >= 0)
       snprintf(config_path, sizeof config_path, "/dev/fd/%d", cfgpipe[0]);
@@ -815,10 +853,11 @@ static char *spawn_curl(const char *url, const char *auth,
     argv[ai++] = "--write-out";
     argv[ai++] = "\n__MOTIRIS_HTTP_STATUS__:%{http_code}";
     argv[ai] = NULL;
-    execvp(curl, argv);
+    execvpe(curl, argv, child_env);
     _exit(127);
   }
 
+  free(child_env);
   close(inpipe[0]);
   close(outpipe[1]);
   int cfg_write = -1;

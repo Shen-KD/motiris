@@ -75,10 +75,13 @@ def execute(command, env, input_text=None):
 
 def invoke(provider, env, key=CANARY):
     url = "http://127.0.0.1:%d/v1/chat/completions" % provider.server_port
-    return execute([
-        str(BINARY), "-p", "spawn security", "-b", url, "-k", key,
+    command = [str(BINARY), "-p", "spawn security", "-b", url]
+    if key is not None:
+        command += ["-k", key]
+    command += [
         "--transport", "curl", "--no-tools", "--no-plugin", "--max-steps", "1",
-    ], env)
+    ]
+    return execute(command, env)
 
 
 def expect_ok(proc):
@@ -90,6 +93,147 @@ def expect_ok(proc):
 def write_executable(path, text):
     path.write_text(text)
     path.chmod(0o700)
+
+
+def check_unrelated_exec_fds(provider, env, root):
+    """Interpose an unrelated fork/exec in the pipe-to-target-exec window."""
+    source = root / "exec_probe.c"
+    library = root / "exec_probe.so"
+    inspector = root / "fd_inspector.py"
+    helper = root / "probe-curl"
+    source.write_text(r'''#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+static int cfg_read = -1, cfg_write = -1;
+
+int pipe(int fds[2]) {
+  static int (*real_pipe)(int[2]);
+  if (!real_pipe) real_pipe = dlsym(RTLD_NEXT, "pipe");
+  int result = real_pipe(fds);
+  if (!result && cfg_read < 0 && getenv("SPAWN_FD_MODE")) {
+    cfg_read = fds[0];
+    cfg_write = fds[1];
+  }
+  return result;
+}
+
+int pipe2(int fds[2], int flags) {
+  static int (*real_pipe2)(int[2], int);
+  if (!real_pipe2) real_pipe2 = dlsym(RTLD_NEXT, "pipe2");
+  int result = real_pipe2(fds, flags);
+  if (!result && cfg_read < 0 && getenv("SPAWN_FD_MODE")) {
+    cfg_read = fds[0];
+    cfg_write = fds[1];
+  }
+  return result;
+}
+
+int close(int fd) {
+  static int (*real_close)(int);
+  if (!real_close) real_close = dlsym(RTLD_NEXT, "close");
+  if (fd == cfg_write && fcntl(cfg_read, F_GETFD) >= 0) {
+    char fd_text[32];
+    snprintf(fd_text, sizeof fd_text, "%d", cfg_read);
+    pid_t pid = fork();
+    if (pid == 0) {
+      char *child_argv[] = {
+        "python3", getenv("SPAWN_FD_INSPECTOR"), getenv("SPAWN_FD_MODE"),
+        getenv("SPAWN_FD_REPORT"), getenv("SPAWN_FD_DONE"), fd_text, NULL
+      };
+      execvp("python3", child_argv);
+      _exit(125);
+    }
+    cfg_read = cfg_write = -1;
+  }
+  return real_close(fd);
+}
+''')
+    build = subprocess.run([
+        "cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-o", str(library), str(source), "-ldl",
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if build.returncode:
+        raise AssertionError("could not build fd probe:\n" + build.stderr)
+    # ASan must precede an interposer when the executable is sanitizer-linked.
+    # Keep the normal build's preload unchanged and do not invoke recursive make.
+    preloads = []
+    linked = subprocess.run(["ldd", str(BINARY)], stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    for line in linked.stdout.splitlines():
+        if "libasan.so" in line and "=>" in line:
+            preloads.append(line.split("=>", 1)[1].strip().split(" ", 1)[0])
+    preloads.append(str(library))
+    write_executable(inspector, '''#!/usr/bin/env python3
+import json, os, select, sys, time
+mode, report, done, fd_text = sys.argv[1:]
+fd = int(fd_text)
+result = {"mode": mode}
+try:
+    os.set_blocking(fd, False)
+    result["inherited"] = True
+except OSError:
+    result["inherited"] = False
+if mode == "read":
+    result["bytes"] = 0
+    if result["inherited"] and select.select([fd], [], [], 2.0)[0]:
+        try:
+            result["bytes"] = len(os.read(fd, 4096))
+        except BlockingIOError:
+            pass
+else:
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not os.path.exists(done):
+        time.sleep(0.01)
+    result["clean_eof"] = os.path.exists(done)
+with open(report, "w") as stream:
+    json.dump(result, stream)
+''')
+    write_executable(helper, '''#!/usr/bin/env python3
+import os, sys, time
+args = sys.argv[1:]
+mode = os.environ["SPAWN_FD_MODE"]
+if mode == "hold":
+    path = args[args.index("--config") + 1]
+    with open(path, "rb") as stream:
+        while stream.read(4096):
+            pass
+    with open(os.environ["SPAWN_FD_DONE"], "w") as done:
+        done.write("done")
+else:
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not os.path.exists(os.environ["SPAWN_FD_REPORT"]):
+        time.sleep(0.01)
+sys.stdin.buffer.read()
+body = b'{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"spawn auth ok"}}]}'
+sys.stdout.buffer.write(body + b"\\n__MOTIRIS_HTTP_STATUS__:200")
+''')
+    failures = []
+    for mode in ("read", "hold"):
+        report = root / ("fd-" + mode + ".json")
+        done = root / ("fd-" + mode + ".done")
+        probe_env = env.copy()
+        probe_env.update({
+            "MOTIRIS_API_KEY": CANARY,
+            "MOTIRIS_CURL": str(helper),
+            "LD_PRELOAD": ":".join(preloads),
+            "SPAWN_FD_TARGET": str(helper),
+            "SPAWN_FD_INSPECTOR": str(inspector),
+            "SPAWN_FD_MODE": mode,
+            "SPAWN_FD_REPORT": str(report),
+            "SPAWN_FD_DONE": str(done),
+        })
+        expect_ok(invoke(provider, probe_env))
+        observed = json.loads(report.read_text())
+        if mode == "read" and (observed["inherited"] or observed["bytes"]):
+            failures.append("unrelated exec inherited the Authorization config fd")
+        if mode == "hold" and not observed["clean_eof"]:
+            failures.append("unrelated exec held the config writer open and delayed EOF")
+    if failures:
+        raise AssertionError("; ".join(failures))
 
 
 def main():
@@ -115,6 +259,8 @@ def main():
             if provider.authorization != ["Bearer " + CANARY]:
                 raise AssertionError("real curl did not receive exactly one test credential")
 
+            check_unrelated_exec_fds(provider, env, root)
+
             # Observe exactly what the spawned process can see without printing the
             # recorded payload on failure. Only a synthetic canary is used.
             trace = root / "trace.json"
@@ -136,6 +282,57 @@ sys.stdout.buffer.write(body + b"\\n__MOTIRIS_HTTP_STATUS__:200")
             if CANARY in observed:
                 raise AssertionError(
                     "spawned curl exposed the test canary in argv or environment")
+
+            # Exercise the real MOTIRIS_API_KEY path and an arbitrary configured
+            # api_key_env. No -k override is used in either case. Scrub the exact
+            # secret wherever it occurs while preserving functional child state.
+            env_failures = []
+            for label, key_env in (("default", None),
+                                   ("custom", "ISSUE_86_PROVIDER_KEY")):
+                if key_env:
+                    (root / "config.json").write_text(
+                        json.dumps({"api_key_env": key_env}))
+                elif (root / "config.json").exists():
+                    (root / "config.json").unlink()
+                secret_env = observed_env.copy()
+                secret_env.update({
+                    "MOTIRIS_API_KEY": CANARY,
+                    "ISSUE_86_PROVIDER_KEY": CANARY,
+                    "ISSUE_86_SECRET_COPY": "prefix-" + CANARY + "-suffix",
+                    "ISSUE_86_KEEP": "retain-me",
+                })
+                expect_ok(invoke(provider, secret_env, key=None))
+                record = json.loads(trace.read_text())
+                leaked = [name for name, value in record["env"].items()
+                          if CANARY in value]
+                if leaked or CANARY in json.dumps(record["argv"]):
+                    env_failures.append(
+                        "%s api_key_env leaked the canary through: %r" %
+                        (label, leaked))
+                for name in ("PATH", "MOTIRIS_CURL", "SPAWN_TRACE",
+                             "ISSUE_86_KEEP"):
+                    if record["env"].get(name) != secret_env[name]:
+                        env_failures.append(
+                            "spawned curl lost functional environment " + name)
+            if env_failures:
+                raise AssertionError("; ".join(env_failures))
+
+            # Dedicated CR/LF rejection: the custom key is selected even though
+            # MOTIRIS_API_KEY contains a valid canary, and no request may escape.
+            for line_break in ("\r", "\n"):
+                injected_env = observed_env.copy()
+                injected_env.update({
+                    "MOTIRIS_API_KEY": CANARY,
+                    "ISSUE_86_PROVIDER_KEY": "safe-prefix" + line_break + "injected",
+                })
+                before = provider.hits.get("/v1/chat/completions", 0)
+                rejected = invoke(provider, injected_env, key=None)
+                after = provider.hits.get("/v1/chat/completions", 0)
+                if (rejected.returncode <= 0 or
+                        "authenticated spawn-curl is unsupported" not in rejected.stderr or
+                        before != after):
+                    raise AssertionError(
+                        "CR/LF credential was not rejected before spawning curl")
 
             # A child which closes stdin before a large request must not kill the
             # parent with SIGPIPE or leave it stuck in a blocking pipe write.
