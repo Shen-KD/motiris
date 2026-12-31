@@ -63,13 +63,11 @@ static int forbidden_v6(const struct in6_addr *addr) {
   if (s[0] == 0x3f && s[1] == 0xfe) return 1;  /* deprecated 6bone. */
   if (s[0] == 0x3f && s[1] == 0xff && (s[2] & 0xf0) == 0)
     return 1;                                    /* 3fff::/20 documentation. */
-  if (s[0] == 0x20 && s[1] == 0x01) {
-    if (s[2] == 0 && s[3] == 0) return 1;      /* Teredo embeds IPv4. */
-    if (s[2] == 0 && (s[3] & 0xf0) == 0x10) return 1; /* ORCHID. */
-    if (s[2] == 0 && s[3] == 0x02 && s[4] == 0 && s[5] == 0)
-      return 1;                                /* benchmarking. */
-    if (s[2] == 0x0d && s[3] == 0xb8) return 1; /* documentation. */
-  }
+  /* 2001::/23 is not globally reachable by default (IETF special-use
+   * assignments, including Teredo, ORCHID and benchmarking). */
+  if (s[0] == 0x20 && s[1] == 0x01 && (s[2] & 0xfe) == 0) return 1;
+  if (s[0] == 0x20 && s[1] == 0x01 && s[2] == 0x0d && s[3] == 0xb8)
+    return 1; /* 2001:db8::/32 documentation. */
   return 0;
 }
 
@@ -176,6 +174,24 @@ static size_t wbuf_cb(char *p, size_t sz, size_t nm, void *ud) {
   return b->truncated ? keep : n;
 }
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+static CURLcode set_protocol_policy(CURL *c, CURLoption option,
+                                    CURLoption legacy_option) {
+  CURLcode rc = curl_easy_setopt(c, option, "http,https");
+  if (rc == CURLE_UNKNOWN_OPTION)
+    rc = curl_easy_setopt(c, legacy_option, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+  return rc;
+}
+
+static int set_protocol_policies(CURL *c) {
+  return (set_protocol_policy(c, CURLOPT_PROTOCOLS_STR,
+                              CURLOPT_PROTOCOLS) == CURLE_OK) &
+         (set_protocol_policy(c, CURLOPT_REDIR_PROTOCOLS_STR,
+                              CURLOPT_REDIR_PROTOCOLS) == CURLE_OK);
+}
+#pragma GCC diagnostic pop
+
 static char *get_url(const char *url, char *errb, size_t errn,
                      int *truncated) {
   *truncated = 0;
@@ -189,8 +205,7 @@ static char *get_url(const char *url, char *errb, size_t errn,
   WBuf b = {0};
   int denied = 0;
   int policy_ok = curl_easy_setopt(c, CURLOPT_PROXY, "") == CURLE_OK;
-  policy_ok &= curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https") == CURLE_OK;
-  policy_ok &= curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https") == CURLE_OK;
+  policy_ok &= set_protocol_policies(c);
   policy_ok &= curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, open_web_socket) == CURLE_OK;
   policy_ok &= curl_easy_setopt(c, CURLOPT_OPENSOCKETDATA, &denied) == CURLE_OK;
   if (!policy_ok) {
@@ -226,13 +241,13 @@ static char *get_url(const char *url, char *errb, size_t errn,
     free(b.data);
     return NULL;
   }
-  if (http != 200) {
-    snprintf(errb, errn, "http status %ld", http);
+  if (rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && b.truncated)) {
+    snprintf(errb, errn, "curl: %s", curl_easy_strerror(rc));
     free(b.data);
     return NULL;
   }
-  if (rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && b.truncated)) {
-    snprintf(errb, errn, "curl: %s", curl_easy_strerror(rc));
+  if (http != 200) {
+    snprintf(errb, errn, "http status %ld", http);
     free(b.data);
     return NULL;
   }

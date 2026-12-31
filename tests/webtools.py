@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
@@ -40,6 +41,7 @@ class WebHandler(BaseHTTPRequestHandler):
         declared = None
         status = 200
         pace_ms = 0
+        stats_delay_ms = 0
         if parsed.path == "/html":
             body = (b"<html><body><h1>Hi there</h1>"
                     b" web ok</body></html>")
@@ -49,8 +51,10 @@ class WebHandler(BaseHTTPRequestHandler):
             chunk = int(query.get("chunk", ["16384"])[0])
             status = int(query.get("status", ["200"])[0])
             pace_ms = int(query.get("pace_ms", ["0"])[0])
+            stats_delay_ms = int(query.get("stats_delay_ms", ["0"])[0])
             if (length < 0 or length > FOUR_MIB or chunk < 1 or
-                    pace_ms < 0 or pace_ms > 100):
+                    pace_ms < 0 or pace_ms > 100 or
+                    stats_delay_ms < 0 or stats_delay_ms > 1000):
                 self.send_error(400)
                 return
             body = b"A" * length
@@ -86,6 +90,8 @@ class WebHandler(BaseHTTPRequestHandler):
             pass
         finally:
             if parsed.path in ("/bytes", "/disconnect"):
+                if stats_delay_ms:
+                    time.sleep(stats_delay_ms / 1000.0)
                 self.server.response_stats.append({
                     "path": self.path,
                     "offered_bytes": len(body),
@@ -185,6 +191,13 @@ def build_adapter(tmp):
     return library
 
 
+def asan_runtime(binary):
+    linked = subprocess.run(["ldd", str(binary)], cwd=str(ROOT), text=True,
+                            stdout=subprocess.PIPE, check=True, timeout=10)
+    match = re.search(r"libasan\.so[^\s]*\s+=>\s+(\S+)", linked.stdout)
+    return match.group(1) if match else None
+
+
 def assert_error_not_truncation(label, result):
     assert "error" in result, (label, result)
     assert "text" not in result, (label, result)
@@ -201,8 +214,12 @@ def measure_4mib(binary, env, provider, web, tmp):
         binary, env, provider,
         public_url(web, "/bytes", {
             "n": FOUR_MIB, "chunk": 16384, "pace_ms": 1,
+            "stats_delay_ms": 100,
         }), time_output=time_output)
     wall = time.perf_counter() - started
+    deadline = time.monotonic() + 5
+    while len(web.response_stats) == stats_count and time.monotonic() < deadline:
+        time.sleep(0.001)
     stats = web.response_stats[stats_count:]
     assert len(stats) == 1, stats
     peak_rss = None
@@ -267,10 +284,12 @@ def main():
                    key.upper() not in {
                        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                    }}
+            asan = asan_runtime(binary)
             env.update({"HOME": str(home), "MOTIRIS_HOME": str(config),
                         "MOTIRIS_PLUGIN_DIR": str(plugins),
                         "MOTIRIS_TOOLS_DIR": str(schemas),
-                        "LD_PRELOAD": str(adapter),
+                        "LD_PRELOAD": ":".join(
+                            ([asan] if asan else []) + [str(adapter)]),
                         "WEBTOOLS_TEST_PUBLIC_IP": PUBLIC_TEST_IP,
                         "WEBTOOLS_TEST_PORT": str(web.server_address[1]),
                         "NO_PROXY": "127.0.0.1,localhost",

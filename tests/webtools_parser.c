@@ -3,6 +3,8 @@
 #include <stdarg.h>
 #undef curl_easy_setopt
 #undef curl_easy_getinfo
+/* Legacy option coverage intentionally uses the pre-7.85 enum values. */
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 
 static CURL *fake_curl_easy_init(void);
 static CURLcode fake_curl_easy_setopt(CURL *c, CURLoption option, ...);
@@ -45,6 +47,7 @@ typedef struct {
   const char *url;
   const char *proxy;
   const char *protocols, *redir_protocols;
+  long protocols_mask, redir_protocols_mask;
   curl_opensocket_callback open_socket;
   void *open_data;
   curl_write_callback write;
@@ -58,7 +61,8 @@ static struct {
   size_t body_len, chunk, offered;
   long http;
   CURLcode result;
-  int performs, attempts, connected;
+  CURLoption legacy_fail_option;
+  int legacy_options, performs, attempts, connected;
 } fake;
 
 static void fake_reset(void) {
@@ -78,9 +82,33 @@ static CURLcode fake_curl_easy_setopt(CURL *c, CURLoption option, ...) {
   case CURLOPT_URL: f->url = va_arg(ap, const char *); break;
   case CURLOPT_PROXY: f->proxy = va_arg(ap, const char *); break;
   case CURLOPT_PROTOCOLS_STR:
+    if (fake.legacy_options) {
+      (void)va_arg(ap, const char *);
+      va_end(ap);
+      return CURLE_UNKNOWN_OPTION;
+    }
     f->protocols = va_arg(ap, const char *); break;
   case CURLOPT_REDIR_PROTOCOLS_STR:
+    if (fake.legacy_options) {
+      (void)va_arg(ap, const char *);
+      va_end(ap);
+      return CURLE_UNKNOWN_OPTION;
+    }
     f->redir_protocols = va_arg(ap, const char *); break;
+  case CURLOPT_PROTOCOLS:
+    f->protocols_mask = va_arg(ap, long);
+    if (option == fake.legacy_fail_option) {
+      va_end(ap);
+      return CURLE_UNKNOWN_OPTION;
+    }
+    break;
+  case CURLOPT_REDIR_PROTOCOLS:
+    f->redir_protocols_mask = va_arg(ap, long);
+    if (option == fake.legacy_fail_option) {
+      va_end(ap);
+      return CURLE_UNKNOWN_OPTION;
+    }
+    break;
   case CURLOPT_OPENSOCKETFUNCTION:
     f->open_socket = va_arg(ap, curl_opensocket_callback); break;
   case CURLOPT_OPENSOCKETDATA: f->open_data = va_arg(ap, void *); break;
@@ -95,11 +123,16 @@ static CURLcode fake_curl_easy_setopt(CURL *c, CURLoption option, ...) {
   return CURLE_OK;
 }
 
-static int fake_scheme_allowed(const char *url, const char *protocols) {
+static int fake_scheme_allowed(const char *url, const char *protocols,
+                               long protocols_mask) {
   int http = !strncasecmp(url, "http://", 7);
   int https = !strncasecmp(url, "https://", 8);
-  if (protocols && strcmp(protocols, "http,https")) return 0;
-  return protocols ? (http || https) : 1;
+  if (protocols)
+    return !strcmp(protocols, "http,https") && (http || https);
+  if (protocols_mask)
+    return protocols_mask == (CURLPROTO_HTTP | CURLPROTO_HTTPS) &&
+           (http || https);
+  return 1;
 }
 
 static CURLcode fake_connect(const char *ip) {
@@ -162,12 +195,13 @@ static CURLcode fake_curl_easy_perform(CURL *c) {
   FakeCurl *f = (FakeCurl *)c;
   fake.performs++;
   if (!f->proxy || *f->proxy) return CURLE_COULDNT_CONNECT;
-  if (!fake_scheme_allowed(f->url, f->protocols))
+  if (!fake_scheme_allowed(f->url, f->protocols, f->protocols_mask))
     return CURLE_UNSUPPORTED_PROTOCOL;
   CURLcode rc = fake_connect(fake.ip);
   if (rc != CURLE_OK) return rc;
   if (fake.redirect_url) {
-    if (!fake_scheme_allowed(fake.redirect_url, f->redir_protocols))
+    if (!fake_scheme_allowed(fake.redirect_url, f->redir_protocols,
+                             f->redir_protocols_mask))
       return CURLE_UNSUPPORTED_PROTOCOL;
     rc = fake_connect(fake.redirect_ip);
     if (rc != CURLE_OK) return rc;
@@ -214,6 +248,48 @@ static void expect_public_url(const char *url, const char *ip) {
   free(out);
 }
 
+static void test_legacy_protocol_options(void) {
+  static const CURLoption failures[] = {
+    CURLOPT_PROTOCOLS, CURLOPT_REDIR_PROTOCOLS
+  };
+  char err[256];
+  int truncated;
+  char *out;
+
+  for (size_t i = 0; i < sizeof failures / sizeof failures[0]; i++) {
+    fake_reset();
+    fake.legacy_options = 1;
+    fake.legacy_fail_option = failures[i];
+    fake.ip = "93.184.216.34";
+    out = get_url("http://public.test/", err, sizeof err, &truncated);
+    if (out || fake.performs || strcmp(err, "URL security policy unavailable"))
+      fail("legacy protocol option failure did not close the request", err);
+  }
+  puts("webtools URL policy: legacy option failures fail closed");
+
+  fake_reset();
+  fake.legacy_options = 1;
+  fake.ip = "93.184.216.34";
+  out = get_url("http://public.test/", err, sizeof err, &truncated);
+  if (!out) fail(err, "legacy protocol fallback");
+  if (fake.handle.protocols || fake.handle.redir_protocols ||
+      fake.handle.protocols_mask != (CURLPROTO_HTTP | CURLPROTO_HTTPS) ||
+      fake.handle.redir_protocols_mask != (CURLPROTO_HTTP | CURLPROTO_HTTPS))
+    fail("legacy protocol masks are not HTTP/HTTPS only", err);
+  free(out);
+
+  fake_reset();
+  fake.legacy_options = 1;
+  fake.ip = "93.184.216.34";
+  fake.redirect_url = "file:///tmp/motiris-canary";
+  fake.redirect_ip = "93.184.216.34";
+  out = get_url("http://public.test/redirect", err, sizeof err, &truncated);
+  if (out || fake.connected != 1 || fake.attempts != 1)
+    fail("legacy redirect protocol mask allowed a local scheme", err);
+  free(out);
+  puts("webtools URL policy: legacy protocol fallback and redirect ok");
+}
+
 static void test_url_policy(void) {
   static const char *const schemes[] = {
     "file:///tmp/motiris-canary", "ftp://example.test/canary",
@@ -228,7 +304,7 @@ static void test_url_policy(void) {
     "192.168.1.1", "198.18.0.1", "198.51.100.1", "203.0.113.1",
     "224.0.0.1", "255.255.255.255", "::", "::1", "::ffff:127.0.0.1",
     "fc00::1", "fd00:ec2::254", "fe80::1", "ff02::1",
-    "2001:db8::1", "2002:7f00:1::1", "3fff::1"
+    "2001:4::1", "2001:db8::1", "2002:7f00:1::1", "3fff::1"
   };
   for (size_t i = 0; i < sizeof denied / sizeof denied[0]; i++)
     expect_url_rejected("http://target.test/", denied[i], 1);
@@ -322,7 +398,21 @@ static void test_download_cap(void) {
   puts("webtools download cap: cap-1/cap/cap+1, chunks, 4 MiB and redirect ok");
 }
 
+static void test_curl_error_precedence(void) {
+  fake_reset();
+  fake.ip = "not-an-ip";
+  fake.http = 0;
+  char err[256];
+  int truncated;
+  char *out = get_url("http://public.test/unreachable", err, sizeof err,
+                      &truncated);
+  if (out || strncmp(err, "curl:", 5) || strstr(err, "http status 0"))
+    fail("connection failure was reported as HTTP status 0", err);
+  puts("webtools download cap: connection failure precedes HTTP status");
+}
+
 static void test_fetch_errors(void) {
+  test_curl_error_precedence();
   expect_fetch_error(100, 200, CURLE_RECV_ERROR);
   expect_fetch_error(0, 200, CURLE_WRITE_ERROR);
   expect_fetch_error(FETCH_CAP, 200, CURLE_WRITE_ERROR);
@@ -505,6 +595,7 @@ static void test_random_malformed(void) {
 }
 
 int main(void) {
+  test_legacy_protocol_options();
   test_url_policy();
   test_download_cap();
   test_fetch_errors();
