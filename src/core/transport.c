@@ -653,11 +653,36 @@ static int curl_shebang_exposes_secret(const char *path, const char *secret) {
   size_t interpreter = pos;
   while (pos < end && line[pos] != ' ' && line[pos] != '\t') pos++;
   if (pos == interpreter) return -1;
+  size_t interpreter_length = pos - interpreter;
+  if (memchr(line + interpreter, '\0', interpreter_length)) return -1;
+  char interpreter_path[sizeof line];
+  memcpy(interpreter_path, line + interpreter, interpreter_length);
+  interpreter_path[interpreter_length] = '\0';
   size_t secret_length = strlen(secret);
-  if (bytes_contain(line + interpreter, pos - interpreter,
+  if (bytes_contain(line + interpreter, interpreter_length,
                     secret, secret_length)) return 1;
   while (pos < end && (line[pos] == ' ' || line[pos] == '\t')) pos++;
-  return bytes_contain(line + pos, end - pos, secret, secret_length);
+  if (bytes_contain(line + pos, end - pos, secret, secret_length)) return 1;
+
+  /* Linux recursively expands script interpreters. Reject that ambiguous chain
+   * rather than allowing a deeper shebang to inject the credential into argv. */
+  int interpreter_fd = open(interpreter_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (interpreter_fd < 0) return -1;
+  char magic[2];
+  size_t magic_length = 0;
+  while (magic_length < sizeof magic) {
+    ssize_t n = read(interpreter_fd, magic + magic_length,
+                     sizeof magic - magic_length);
+    if (n > 0) magic_length += (size_t)n;
+    else if (!n) break;
+    else if (errno != EINTR) {
+      close(interpreter_fd);
+      return -1;
+    }
+  }
+  close(interpreter_fd);
+  if (magic_length < sizeof magic) return -1;
+  return magic[0] == '#' && magic[1] == '!' ? 1 : 0;
 }
 
 extern char **environ;

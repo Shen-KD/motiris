@@ -482,6 +482,31 @@ int main(int argc, char **argv) {
               "curl arguments would expose the selected credential" not in proc.stderr):
             failures.append("shebang-final-" + kind + "-argv-not-fail-closed")
 
+    # Linux recursively expands a script interpreter. A native recorder at the
+    # end of that chain observes the secret optional argument from the inner
+    # script even though the outer script's own shebang contains no credential.
+    nested_directory = root / "shebang-nested-script"
+    nested_directory.mkdir()
+    inner = nested_directory / "inner"
+    outer = nested_directory / "outer"
+    write_executable(inner, "#!" + str(recorder) + " " + CANARY + "\n")
+    write_executable(outer, "#!" + str(inner) + "\n")
+    trace = root / "shebang-nested-script-argv.bin"
+    probe_env = env.copy()
+    probe_env.update({
+        "PATH": "/usr/bin:/bin",
+        "MOTIRIS_API_KEY": CANARY,
+        "MOTIRIS_CURL": str(outer),
+        "SPAWN_ARGV_TRACE": str(trace),
+    })
+    proc = invoke(provider, probe_env, key=None)
+    observed = trace.read_bytes() if trace.exists() else b""
+    if CANARY.encode() in observed:
+        failures.append("shebang-nested-script-argv")
+    elif (proc.returncode <= 0 or trace.exists() or
+          "curl arguments would expose the selected credential" not in proc.stderr):
+        failures.append("shebang-nested-script-argv-not-fail-closed")
+
     if failures:
         raise AssertionError(
             "spawned-curl argv/executable credential checks failed: " +
