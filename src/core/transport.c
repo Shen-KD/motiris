@@ -612,6 +612,54 @@ static char *find_curl(void) {
   return NULL;
 }
 
+static int bytes_contain(const char *text, size_t length,
+                         const char *needle, size_t needle_length) {
+  if (needle_length > length) return 0;
+  for (size_t i = 0; i <= length - needle_length; i++) {
+    if (!memcmp(text + i, needle, needle_length)) return 1;
+  }
+  return 0;
+}
+
+/* Inspect only the bounded prefix which Linux can use for a script interpreter.
+ * Native binaries need no further parsing; every inspection error fails closed. */
+static int curl_shebang_exposes_secret(const char *path, const char *secret) {
+  char line[256];
+  size_t length = 0;
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return -1;
+  while (length < sizeof line) {
+    ssize_t n = read(fd, line + length, sizeof line - length);
+    if (n > 0) {
+      size_t offset = length;
+      length += (size_t)n;
+      if (memchr(line + offset, '\n', (size_t)n)) break;
+    } else if (!n) {
+      break;
+    } else if (errno != EINTR) {
+      close(fd);
+      return -1;
+    }
+  }
+  close(fd);
+  if (length < 2 || line[0] != '#' || line[1] != '!') return 0;
+
+  size_t end = length;
+  for (size_t i = 2; i < length; i++) {
+    if (line[i] == '\n' || line[i] == '\r') { end = i; break; }
+  }
+  size_t pos = 2;
+  while (pos < end && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+  size_t interpreter = pos;
+  while (pos < end && line[pos] != ' ' && line[pos] != '\t') pos++;
+  if (pos == interpreter) return -1;
+  size_t secret_length = strlen(secret);
+  if (bytes_contain(line + interpreter, pos - interpreter,
+                    secret, secret_length)) return 1;
+  while (pos < end && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+  return bytes_contain(line + pos, end - pos, secret, secret_length);
+}
+
 extern char **environ;
 
 /* Build before fork: no allocation or environment mutation in the child.
@@ -863,13 +911,13 @@ static char *spawn_curl(const char *url, const char *auth,
     p += sprintf(p, "\"\n");
   }
   memcpy(p, after_auth, sizeof after_auth);
-  if (pipe(inpipe)) {
+  if (pipe2(inpipe, O_CLOEXEC)) {
     if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
     free(config);
     if (err) *err = strdup("curl pipe setup failed");
     return NULL;
   }
-  if (pipe(outpipe)) {
+  if (pipe2(outpipe, O_CLOEXEC)) {
     close(inpipe[0]); close(inpipe[1]);
     if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
     free(config);
@@ -912,11 +960,12 @@ static char *spawn_curl(const char *url, const char *auth,
   const char *secret = auth && !strncmp(auth, auth_prefix, sizeof auth_prefix - 1)
       ? auth + sizeof auth_prefix - 1 : NULL;
   if (secret && *secret) {
-    /* A shebang interpreter receives the script path from the kernel. */
+    /* Kernel shebang expansion inserts the interpreter and optional argument. */
     int exposed = strstr(curl, secret) != NULL;
     for (int i = 0; argv[i] && !exposed; i++) {
       if (strstr(argv[i], secret)) exposed = 1;
     }
+    if (!exposed && curl_shebang_exposes_secret(curl, secret)) exposed = 1;
     if (exposed) {
       close(inpipe[0]); close(inpipe[1]);
       close(outpipe[0]); close(outpipe[1]);
@@ -942,14 +991,18 @@ static char *spawn_curl(const char *url, const char *auth,
   }
 
   if (pid == 0) { /* child: async-signal-safe operations only */
-    dup2(inpipe[0], 0);
-    dup2(outpipe[1], 1);
+    if (dup2(inpipe[0], 0) < 0 || dup2(outpipe[1], 1) < 0) _exit(127);
     /* A low pipe fd may now be the redirected stdin or stdout. */
     if (inpipe[0] > 1) close(inpipe[0]);
     if (inpipe[1] > 1) close(inpipe[1]);
     if (outpipe[0] > 1) close(outpipe[0]);
     if (outpipe[1] > 1) close(outpipe[1]);
     if (cfgpipe[1] > 1) close(cfgpipe[1]);
+    /* dup2 clears CLOEXEC unless source and destination are already equal. */
+    for (int fd = 0; fd <= 1; fd++) {
+      int flags = fcntl(fd, F_GETFD, 0);
+      if (flags < 0 || fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) < 0) _exit(127);
+    }
     if (cfgpipe[0] >= 0) {
       int flags = fcntl(cfgpipe[0], F_GETFD, 0);
       if (flags < 0 || fcntl(cfgpipe[0], F_SETFD, flags & ~FD_CLOEXEC) < 0)

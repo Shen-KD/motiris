@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 
@@ -118,15 +119,29 @@ def check_unrelated_exec_fds(provider, env, root):
 #include <unistd.h>
 
 static int cfg_read = -1, cfg_write = -1;
+static int in_read = -1, in_write = -1, out_read = -1, out_write = -1;
+static int pipe_count;
+
+static void record_pipe(int fds[2]) {
+  if (!getenv("SPAWN_FD_MODE")) return;
+  if (pipe_count == 0) {
+    cfg_read = fds[0];
+    cfg_write = fds[1];
+  } else if (pipe_count == 1) {
+    in_read = fds[0];
+    in_write = fds[1];
+  } else if (pipe_count == 2) {
+    out_read = fds[0];
+    out_write = fds[1];
+  }
+  pipe_count++;
+}
 
 int pipe(int fds[2]) {
   static int (*real_pipe)(int[2]);
   if (!real_pipe) real_pipe = dlsym(RTLD_NEXT, "pipe");
   int result = real_pipe(fds);
-  if (!result && cfg_read < 0 && getenv("SPAWN_FD_MODE")) {
-    cfg_read = fds[0];
-    cfg_write = fds[1];
-  }
+  if (!result) record_pipe(fds);
   return result;
 }
 
@@ -134,10 +149,7 @@ int pipe2(int fds[2], int flags) {
   static int (*real_pipe2)(int[2], int);
   if (!real_pipe2) real_pipe2 = dlsym(RTLD_NEXT, "pipe2");
   int result = real_pipe2(fds, flags);
-  if (!result && cfg_read < 0 && getenv("SPAWN_FD_MODE")) {
-    cfg_read = fds[0];
-    cfg_write = fds[1];
-  }
+  if (!result) record_pipe(fds);
   return result;
 }
 
@@ -159,24 +171,30 @@ int fcntl(int fd, int cmd, ...) {
   return result;
 }
 
-int close(int fd) {
-  static int (*real_close)(int);
-  if (!real_close) real_close = dlsym(RTLD_NEXT, "close");
-  if (fd == cfg_write && fcntl(cfg_read, F_GETFD) >= 0) {
-    char fd_text[32];
-    snprintf(fd_text, sizeof fd_text, "%d", cfg_read);
-    pid_t pid = fork();
+pid_t fork(void) {
+  static pid_t (*real_fork)(void);
+  if (!real_fork) real_fork = dlsym(RTLD_NEXT, "fork");
+  if (out_write >= 0 && getenv("SPAWN_FD_MODE")) {
+    char cfg_text[32], in_read_text[32], in_write_text[32];
+    char out_read_text[32], out_write_text[32];
+    snprintf(cfg_text, sizeof cfg_text, "%d", cfg_read);
+    snprintf(in_read_text, sizeof in_read_text, "%d", in_read);
+    snprintf(in_write_text, sizeof in_write_text, "%d", in_write);
+    snprintf(out_read_text, sizeof out_read_text, "%d", out_read);
+    snprintf(out_write_text, sizeof out_write_text, "%d", out_write);
+    pid_t pid = real_fork();
     if (pid == 0) {
       char *child_argv[] = {
         "python3", getenv("SPAWN_FD_INSPECTOR"), getenv("SPAWN_FD_MODE"),
-        getenv("SPAWN_FD_REPORT"), getenv("SPAWN_FD_DONE"), fd_text, NULL
+        getenv("SPAWN_FD_REPORT"), getenv("SPAWN_FD_DONE"), cfg_text,
+        in_read_text, in_write_text, out_read_text, out_write_text, NULL
       };
       execvp("python3", child_argv);
       _exit(125);
     }
-    cfg_read = cfg_write = -1;
+    out_write = -1;
   }
-  return real_close(fd);
+  return real_fork();
 }
 ''')
     build = subprocess.run([
@@ -196,21 +214,32 @@ int close(int fd) {
     preloads.append(str(library))
     write_executable(inspector, '''#!/usr/bin/env python3
 import json, os, select, sys, time
-mode, report, done, fd_text = sys.argv[1:]
-fd = int(fd_text)
-result = {"mode": mode}
-try:
-    os.set_blocking(fd, False)
-    result["inherited"] = True
-except OSError:
-    result["inherited"] = False
+(mode, report, done, cfg_text, in_read_text, in_write_text,
+ out_read_text, out_write_text) = sys.argv[1:]
+descriptors = {
+    "config-read": int(cfg_text),
+    "input-read": int(in_read_text),
+    "input-write": int(in_write_text),
+    "output-read": int(out_read_text),
+    "output-write": int(out_write_text),
+}
+result = {"mode": mode, "inherited": []}
+for name, fd in descriptors.items():
+    try:
+        os.set_blocking(fd, False)
+        result["inherited"].append(name)
+    except OSError:
+        pass
 if mode == "read":
-    result["bytes"] = 0
-    if result["inherited"] and select.select([fd], [], [], 2.0)[0]:
-        try:
-            result["bytes"] = len(os.read(fd, 4096))
-        except BlockingIOError:
-            pass
+    for label, name in (("config_bytes", "config-read"),
+                        ("request_bytes", "input-read")):
+        result[label] = 0
+        fd = descriptors[name]
+        if name in result["inherited"] and select.select([fd], [], [], 2.0)[0]:
+            try:
+                result[label] = len(os.read(fd, 4096))
+            except BlockingIOError:
+                pass
 else:
     deadline = time.monotonic() + 2.0
     while time.monotonic() < deadline and not os.path.exists(done):
@@ -228,6 +257,7 @@ if mode == "hold":
     with open(path, "rb") as stream:
         while stream.read(4096):
             pass
+    sys.stdin.buffer.read()
     with open(os.environ["SPAWN_FD_DONE"], "w") as done:
         done.write("done")
 else:
@@ -255,10 +285,14 @@ sys.stdout.buffer.write(body + b"\\n__MOTIRIS_HTTP_STATUS__:200")
         })
         expect_ok(invoke(provider, probe_env))
         observed = json.loads(report.read_text())
-        if mode == "read" and (observed["inherited"] or observed["bytes"]):
-            failures.append("unrelated exec inherited the Authorization config fd")
+        if observed["inherited"]:
+            failures.append(mode + " unrelated exec inherited pipe fds: " +
+                            ",".join(observed["inherited"]))
+        if mode == "read" and (observed["config_bytes"] or
+                               observed["request_bytes"]):
+            failures.append("unrelated exec read config or request bytes")
         if mode == "hold" and not observed["clean_eof"]:
-            failures.append("unrelated exec held the config writer open and delayed EOF")
+            failures.append("unrelated exec held a pipe writer open and delayed EOF")
     if failures:
         raise AssertionError("; ".join(failures))
 
@@ -417,6 +451,37 @@ int main(int argc, char **argv) {
           "curl arguments would expose the selected credential" not in proc.stderr):
         failures.append("shebang-final-script-argv-not-fail-closed")
 
+    # The kernel also inserts the interpreter path and its one optional argument
+    # into the final argv. Record that native argv rather than inferring it.
+    for kind in ("interpreter", "argument"):
+        directory = root / ("shebang-" + kind)
+        directory.mkdir()
+        helper = directory / "curl"
+        if kind == "interpreter":
+            interpreter_directory = directory / CANARY
+            interpreter_directory.mkdir()
+            interpreter = interpreter_directory / "recorder"
+            interpreter.symlink_to(recorder)
+            shebang = str(interpreter)
+        else:
+            shebang = str(recorder) + " " + CANARY
+        write_executable(helper, "#!" + shebang + "\n")
+        trace = root / ("shebang-final-" + kind + "-argv.bin")
+        probe_env = env.copy()
+        probe_env.update({
+            "PATH": "/usr/bin:/bin",
+            "MOTIRIS_API_KEY": CANARY,
+            "MOTIRIS_CURL": str(helper),
+            "SPAWN_ARGV_TRACE": str(trace),
+        })
+        proc = invoke(provider, probe_env, key=None)
+        observed = trace.read_bytes() if trace.exists() else b""
+        if CANARY.encode() in observed:
+            failures.append("shebang-final-" + kind + "-argv")
+        elif (proc.returncode <= 0 or trace.exists() or
+              "curl arguments would expose the selected credential" not in proc.stderr):
+            failures.append("shebang-final-" + kind + "-argv-not-fail-closed")
+
     if failures:
         raise AssertionError(
             "spawned-curl argv/executable credential checks failed: " +
@@ -455,9 +520,17 @@ def main():
                     "rc=%d\nstderr=%s\nrequests=%d" %
                     (closed.returncode, closed.stderr, len(provider.authorization)))
 
-            check_unrelated_exec_fds(provider, env, root)
-            check_async_safe_child(provider, env, root)
-            check_secret_argv(provider, env, root)
+            checks = {
+                "fds": check_unrelated_exec_fds,
+                "async": check_async_safe_child,
+                "argv": check_secret_argv,
+            }
+            selected = sys.argv[1:] or list(checks)
+            unknown = [name for name in selected if name not in checks]
+            if unknown:
+                raise AssertionError("unknown focused checks: " + ",".join(unknown))
+            for name in selected:
+                checks[name](provider, env, root)
 
             # Observe exactly what the spawned process can see without printing the
             # recorded payload on failure. Only a synthetic canary is used.
