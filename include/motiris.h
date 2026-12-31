@@ -239,8 +239,9 @@ const char *motiris_api_key(MotirisAgent *a);
 
 /* ---- centralized config: $HOME/.motiris/{env,config.json,AGENTS.md,SOUL.md}
  * and skills/<name>/SKILL.md ---- */
-/* Load before new(). Reloads replace only values still owned by the previous
- * env-file load; later explicit shell changes always win and are preserved. */
+/* Load before new(). Reloads replace tracked values in place, without an
+ * unset window for keys in the new file. Later different-value shell changes
+ * win. Same-value setenv is indistinguishable from unchanged file ownership. */
 void motiris_load_env(void);
 void motiris_apply_config(MotirisAgent *a);   /* preserves pre-disabled tools */
 int  motiris_init_config(void);               /* write templates */

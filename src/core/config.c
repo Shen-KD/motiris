@@ -40,37 +40,61 @@ static char *config_dir(void) {
 }
 
 /* Track every value injected by the env file, not only precedence keys.
- * Values let a later reload distinguish library-owned entries from explicit
- * shell changes. The table is bounded; untracked entries fail closed. */
+ * A reload replaces tracked values in place, then removes only keys absent
+ * from the new file. A same-value setenv has no observable provenance change;
+ * only a different-value shell modification transfers ownership. */
 #define ENV_FILE_MAX_KEYS 64
 #define ENV_FILE_KEY_MAX 128
 struct file_env {
   char *key;
   char *value;
+  int seen;
 };
 static struct file_env file_envs[ENV_FILE_MAX_KEYS];
 static int n_file_envs;
 
-static void clear_file_envs(void) {
+static int file_env_index(const char *key) {
+  for (int i = 0; i < n_file_envs; i++)
+    if (!strcmp(file_envs[i].key, key)) return i;
+  return -1;
+}
+
+static void begin_file_env_reload(void) {
+  for (int i = 0; i < n_file_envs; i++) file_envs[i].seen = 0;
+}
+
+static void finish_file_env_reload(void) {
+  int kept = 0;
   for (int i = 0; i < n_file_envs; i++) {
+    if (file_envs[i].seen) {
+      if (kept != i) file_envs[kept] = file_envs[i];
+      kept++;
+      continue;
+    }
     const char *current = getenv(file_envs[i].key);
     if (current && !strcmp(current, file_envs[i].value))
       unsetenv(file_envs[i].key);
     free(file_envs[i].key);
     free(file_envs[i].value);
   }
-  n_file_envs = 0;
+  n_file_envs = kept;
 }
 
 static void setenv_default(const char *key, const char *val) {
-  if (!val || !*val || getenv(key)) return;
-  if (strlen(key) >= ENV_FILE_KEY_MAX || n_file_envs >= ENV_FILE_MAX_KEYS) {
+  if (!val || !*val) return;
+  int old = file_env_index(key);
+  if (old >= 0 && file_envs[old].seen) return; /* first file entry wins */
+  const char *current = getenv(key);
+  if (current && (old < 0 || strcmp(current, file_envs[old].value)))
+    return; /* pre-existing or explicitly changed shell value */
+  if (strlen(key) >= ENV_FILE_KEY_MAX ||
+      (old < 0 && n_file_envs >= ENV_FILE_MAX_KEYS)) {
     fprintf(stderr, "motiris: env file key limit reached; entry skipped\n");
     return;
   }
-  char *owned_key = strdup(key);
+  char *owned_key = old < 0 ? strdup(key) : NULL;
   char *owned_value = strdup(val);
-  if (!owned_key || !owned_value) {
+  if ((old < 0 && !owned_key) || !owned_value) {
     free(owned_key);
     free(owned_value);
     fprintf(stderr, "motiris: unable to retain env file entry\n");
@@ -82,19 +106,24 @@ static void setenv_default(const char *key, const char *val) {
     fprintf(stderr, "motiris: unable to apply env file entry\n");
     return;
   }
-  file_envs[n_file_envs].key = owned_key;
-  file_envs[n_file_envs].value = owned_value;
-  n_file_envs++;
+  if (old >= 0) {
+    free(file_envs[old].value);
+    file_envs[old].value = owned_value;
+    file_envs[old].seen = 1;
+  } else {
+    file_envs[n_file_envs].key = owned_key;
+    file_envs[n_file_envs].value = owned_value;
+    file_envs[n_file_envs].seen = 1;
+    n_file_envs++;
+  }
 }
 
 /* 1 = shell-exported (wins over config.json); 0 = unset or unchanged file value */
 static int env_overrides(const char *key) {
   const char *current = getenv(key);
   if (!current) return 0;
-  for (int i = 0; i < n_file_envs; i++)
-    if (!strcmp(file_envs[i].key, key))
-      return strcmp(current, file_envs[i].value) != 0;
-  return 1;
+  int i = file_env_index(key);
+  return i < 0 || strcmp(current, file_envs[i].value) != 0;
 }
 
 /* parse KEY=VALUE lines; apply MOTIRIS_* vars as defaults.
@@ -161,12 +190,13 @@ static void load_env_file(const char *path) {
 }
 
 void motiris_load_env(void) {
-  clear_file_envs();
+  begin_file_env_reload();
   char *d = config_dir();
   size_t n = strlen(d) + 16;
   char *p = malloc(n);
   snprintf(p, n, "%s/env", d);
   load_env_file(p);
+  finish_file_env_reload();
   free(p);
   free(d);
 }

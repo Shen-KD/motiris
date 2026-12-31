@@ -127,7 +127,7 @@ test-config-env: motiris
 	@mkdir -p build
 	$(CC) $(CONFIG_ENV_TEST_CFLAGS) $(CPPFLAGS) -o build/config-env-reload \
 		tests/config_env_reload.c src/vendor/cJSON.o libmotiris_core.a \
-		$(CONFIG_ENV_TEST_LDFLAGS) $(THREAD_FLAGS)
+		$(CONFIG_ENV_TEST_LDFLAGS) $(THREAD_FLAGS) -Wl,--wrap=unsetenv
 	build/config-env-reload
 	python3 tests/config_env.py
 

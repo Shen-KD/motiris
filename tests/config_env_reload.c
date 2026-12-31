@@ -1,11 +1,48 @@
 /* Same-process env ownership and precedence regressions (#74). */
 #include "motiris.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* Deterministic observer for the unset/set window in env-file reloads. */
+static pthread_mutex_t observer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t observer_cond = PTHREAD_COND_INITIALIZER;
+static int observer_armed, observer_ready, observer_done, observer_missing;
+static char observer_value[64];
+
+static void observer_publish(void) {
+  pthread_mutex_lock(&observer_lock);
+  if (observer_armed && !observer_ready) {
+    const char *value = getenv("MOTIRIS_API_KEY");
+    observer_missing = !value;
+    snprintf(observer_value, sizeof observer_value, "%s", value ? value : "");
+    observer_ready = 1;
+    pthread_cond_broadcast(&observer_cond);
+    while (!observer_done) pthread_cond_wait(&observer_cond, &observer_lock);
+  }
+  pthread_mutex_unlock(&observer_lock);
+}
+
+int __real_unsetenv(const char *key);
+int __wrap_unsetenv(const char *key) {
+  int rc = __real_unsetenv(key);
+  if (observer_armed && !strcmp(key, "MOTIRIS_API_KEY")) observer_publish();
+  return rc;
+}
+
+static void *observe_key(void *unused) {
+  (void)unused;
+  pthread_mutex_lock(&observer_lock);
+  while (!observer_ready) pthread_cond_wait(&observer_cond, &observer_lock);
+  observer_done = 1;
+  pthread_cond_broadcast(&observer_cond);
+  pthread_mutex_unlock(&observer_lock);
+  return NULL;
+}
 
 /* Minimal adapters for production core objects; tools/MCP are out of scope. */
 int motiris_register_core_tools_count(void) { return 0; }
@@ -95,7 +132,17 @@ int main(void) {
   CHECK(!load_from(a), "load A");
   CHECK(getenv("MOTIRIS_API_KEY") &&
         !strcmp(getenv("MOTIRIS_API_KEY"), "key-A"), "A key not loaded");
+  pthread_t observer;
+  observer_armed = 1;
+  CHECK(!pthread_create(&observer, NULL, observe_key, NULL),
+        "create env observer");
   CHECK(!load_from(b), "load B after A");
+  observer_publish();
+  observer_armed = 0;
+  CHECK(!pthread_join(observer, NULL), "join env observer");
+  CHECK(!observer_missing, "reload exposed a transient missing API key");
+  CHECK(!strcmp(observer_value, "key-A") || !strcmp(observer_value, "key-B"),
+        "observer saw a value outside the old/new env files");
   CHECK(getenv("MOTIRIS_API_KEY") &&
         !strcmp(getenv("MOTIRIS_API_KEY"), "key-B"),
         "A key survived switch to B");
