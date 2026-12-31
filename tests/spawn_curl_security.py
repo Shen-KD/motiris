@@ -79,8 +79,9 @@ def execute(command, env, input_text=None, preexec_fn=None):
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
-def invoke(provider, env, key=CANARY, close_stdio=False):
-    url = "http://127.0.0.1:%d/v1/chat/completions" % provider.server_port
+def invoke(provider, env, key=CANARY, close_stdio=False, url_suffix=""):
+    url = ("http://127.0.0.1:%d/v1/chat/completions" % provider.server_port +
+           url_suffix)
     command = [str(BINARY), "-p", "spawn security", "-b", url]
     if key is not None:
         command += ["-k", key]
@@ -329,6 +330,70 @@ pid_t fork(void) {
         raise AssertionError("unsafe calls after fork: " + repr(unsafe))
 
 
+def check_secret_argv(provider, env, root):
+    """Keep selected credentials out of every raw spawned-curl argv entry."""
+    source = root / "argv_recorder.c"
+    recorder = root / "argv-recorder"
+    source.write_text(r'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+  const char *path = getenv("SPAWN_ARGV_TRACE");
+  if (!path) return 100;
+  FILE *stream = fopen(path, "wb");
+  if (!stream) return 101;
+  for (int i = 0; i < argc; i++) {
+    if (fwrite(argv[i], strlen(argv[i]) + 1, 1, stream) != 1) return 102;
+  }
+  if (fclose(stream)) return 103;
+  char input[4096];
+  while (read(STDIN_FILENO, input, sizeof input) > 0) {}
+  static const char response[] =
+      "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"spawn auth ok\"}}]}\n"
+      "__MOTIRIS_HTTP_STATUS__:200";
+  return fputs(response, stdout) == EOF;
+}
+''')
+    build = subprocess.run([
+        "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+        "-o", str(recorder), str(source),
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if build.returncode:
+        raise AssertionError("could not build argv recorder:\n" + build.stderr)
+
+    failures = []
+    for length in range(1, 8):
+        secret = "ABCDEFG"[:length]
+        for kind in ("url", "executable"):
+            label = "%s-short-%d" % (kind, length)
+            trace = root / (label + ".bin")
+            probe_env = env.copy()
+            probe_env.update({
+                "PATH": "/usr/bin:/bin",
+                "MOTIRIS_API_KEY": secret,
+                "SPAWN_ARGV_TRACE": str(trace),
+            })
+            url_suffix = ""
+            if kind == "url":
+                probe_env["MOTIRIS_CURL"] = str(recorder)
+                url_suffix = "?api_key=" + secret
+            else:
+                directory = root / ("executable-" + secret)
+                directory.mkdir()
+                executable = directory / "curl"
+                executable.symlink_to(recorder)
+                probe_env["MOTIRIS_CURL"] = str(executable)
+            expect_ok(invoke(provider, probe_env, key=None,
+                             url_suffix=url_suffix))
+            if secret.encode() in trace.read_bytes():
+                failures.append(label)
+    if failures:
+        raise AssertionError(
+            "selected secret reached spawned curl argv: " + ", ".join(failures))
+
+
 def main():
     if not BINARY.is_file():
         raise AssertionError("build motiris before running spawned-curl tests")
@@ -363,6 +428,7 @@ def main():
 
             check_unrelated_exec_fds(provider, env, root)
             check_async_safe_child(provider, env, root)
+            check_secret_argv(provider, env, root)
 
             # Observe exactly what the spawned process can see without printing the
             # recorded payload on failure. Only a synthetic canary is used.

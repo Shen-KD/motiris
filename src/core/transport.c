@@ -802,37 +802,67 @@ static char *spawn_curl(const char *url, const char *auth,
   }
   int inpipe[2], outpipe[2], cfgpipe[2] = { -1, -1 };
   char *config = NULL;
+  int no_config_fd = access("/dev/fd", F_OK);
+  /* curl's config language is line oriented: reject injection rather than
+   * attempting to quote untrusted line breaks. */
+  if (auth && (strchr(auth, '\n') || strchr(auth, '\r') || no_config_fd)) {
+    if (err) *err = strdup("authenticated spawn-curl is unsupported");
+    return NULL;
+  }
+  if (strchr(url, '\n') || strchr(url, '\r') || no_config_fd) {
+    if (err) *err = strdup("spawn-curl URL is unsupported");
+    return NULL;
+  }
+  static const char before_url[] =
+      "silent\n"
+      "show-error\n"
+      "location\n"
+      "max-time = \"120\"\n"
+      "request = \"POST\"\n";
+  static const char before_auth[] =
+      "header = \"Content-Type: application/json\"\n"
+      "header = \"Accept: application/json\"\n";
+  static const char after_auth[] =
+      "data-binary = \"@-\"\n"
+      "write-out = \"\\n__MOTIRIS_HTTP_STATUS__:%{http_code}\"\n";
+  size_t length = sizeof before_url + strlen(url) * 2 + sizeof "url = \"\"\n" +
+      sizeof before_auth + sizeof after_auth;
+  if (auth) length += strlen(auth) * 2 + sizeof "header = \"\"\n";
+  config = malloc(length);
+  if (!config || pipe2(cfgpipe, O_CLOEXEC)) {
+    free(config);
+    if (err) *err = strdup("curl config pipe setup failed");
+    return NULL;
+  }
+  int cfg_read = fcntl(cfgpipe[0], F_DUPFD_CLOEXEC, 3);
+  if (cfg_read < 0) {
+    close(cfgpipe[0]); close(cfgpipe[1]);
+    free(config);
+    if (err) *err = strdup("curl config pipe setup failed");
+    return NULL;
+  }
+  close(cfgpipe[0]);
+  cfgpipe[0] = cfg_read;
+  char *p = config;
+  memcpy(p, before_url, sizeof before_url - 1);
+  p += sizeof before_url - 1;
+  p += sprintf(p, "url = \"");
+  for (const char *s = url; *s; s++) {
+    if (*s == '\\' || *s == '"') *p++ = '\\';
+    *p++ = *s;
+  }
+  p += sprintf(p, "\"\n");
+  memcpy(p, before_auth, sizeof before_auth - 1);
+  p += sizeof before_auth - 1;
   if (auth) {
-    /* curl's config language is line oriented: reject header injection rather
-     * than attempting to quote untrusted API-key bytes. */
-    if (strchr(auth, '\n') || strchr(auth, '\r') || access("/dev/fd", F_OK)) {
-      if (err) *err = strdup("authenticated spawn-curl is unsupported");
-      return NULL;
-    }
-    size_t length = strlen(auth) * 2 + sizeof "header = \"\"\n";
-    config = malloc(length);
-    if (!config || pipe2(cfgpipe, O_CLOEXEC)) {
-      free(config);
-      if (err) *err = strdup("curl config pipe setup failed");
-      return NULL;
-    }
-    int cfg_read = fcntl(cfgpipe[0], F_DUPFD_CLOEXEC, 3);
-    if (cfg_read < 0) {
-      close(cfgpipe[0]); close(cfgpipe[1]);
-      free(config);
-      if (err) *err = strdup("curl config pipe setup failed");
-      return NULL;
-    }
-    close(cfgpipe[0]);
-    cfgpipe[0] = cfg_read;
-    char *p = config;
     p += sprintf(p, "header = \"");
     for (const char *s = auth; *s; s++) {
       if (*s == '\\' || *s == '"') *p++ = '\\';
       *p++ = *s;
     }
-    memcpy(p, "\"\n", 3);
+    p += sprintf(p, "\"\n");
   }
+  memcpy(p, after_auth, sizeof after_auth);
   if (pipe(inpipe)) {
     if (cfgpipe[0] >= 0) { close(cfgpipe[0]); close(cfgpipe[1]); }
     free(config);
@@ -868,23 +898,33 @@ static char *spawn_curl(const char *url, const char *auth,
     return NULL;
   }
 
-  /* Everything except descriptor setup and execve is prepared before fork. */
-  char config_path[64] = "";
-  if (cfgpipe[0] >= 0)
-    snprintf(config_path, sizeof config_path, "/dev/fd/%d", cfgpipe[0]);
-  char *argv[24];
+  /* Everything except descriptor setup and execve is prepared before fork.
+   * Only fixed, non-credential arguments remain visible in the child's argv. */
+  char config_path[64];
+  snprintf(config_path, sizeof config_path, "/dev/fd/%d", cfgpipe[0]);
+  char *argv[4];
   int ai = 0;
-  argv[ai++] = curl;
-  argv[ai++] = "-sS"; argv[ai++] = "-L";
-  argv[ai++] = "--max-time"; argv[ai++] = "120";
-  argv[ai++] = "-X"; argv[ai++] = "POST"; argv[ai++] = (char *)url;
-  argv[ai++] = "-H"; argv[ai++] = "Content-Type: application/json";
-  argv[ai++] = "-H"; argv[ai++] = "Accept: application/json";
-  if (auth) { argv[ai++] = "--config"; argv[ai++] = config_path; }
-  argv[ai++] = "--data-binary"; argv[ai++] = "@-";
-  argv[ai++] = "--write-out";
-  argv[ai++] = "\n__MOTIRIS_HTTP_STATUS__:%{http_code}";
+  argv[ai++] = "curl";
+  argv[ai++] = "--config"; argv[ai++] = config_path;
   argv[ai] = NULL;
+
+  static const char auth_prefix[] = "Authorization: Bearer ";
+  const char *secret = auth && !strncmp(auth, auth_prefix, sizeof auth_prefix - 1)
+      ? auth + sizeof auth_prefix - 1 : NULL;
+  if (secret && *secret) {
+    for (int i = 0; argv[i]; i++) {
+      if (strstr(argv[i], secret)) {
+        close(inpipe[0]); close(inpipe[1]);
+        close(outpipe[0]); close(outpipe[1]);
+        close(cfgpipe[0]); close(cfgpipe[1]);
+        free(curl);
+        free(child_env);
+        free(config);
+        if (err) *err = strdup("curl arguments would expose the selected credential");
+        return NULL;
+      }
+    }
+  }
 
   pid_t pid = fork();
   if (pid < 0) {
