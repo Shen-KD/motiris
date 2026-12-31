@@ -93,6 +93,24 @@ static void finish_file_env_reload(void) {
   n_staged_file_envs = 0;
 }
 
+static void abort_file_env_reload(void) {
+  for (int i = 0; i < n_staged_file_envs; i++) {
+    struct staged_file_env *staged = &staged_file_envs[i];
+    if (staged->retain_current) continue;
+    int old = file_env_index(staged->env.key);
+    const char *current = getenv(staged->env.key);
+    if (current && !strcmp(current, staged->env.value)) {
+      if (old >= 0)
+        setenv(staged->env.key, file_envs[old].value, 1);
+      else
+        unsetenv(staged->env.key);
+    }
+    free(staged->env.key);
+    free(staged->env.value);
+  }
+  n_staged_file_envs = 0;
+}
+
 static void setenv_default(const char *key, const char *val) {
   if (!val || !*val) return;
   if (staged_file_env_index(key) >= 0) return; /* first file entry wins */
@@ -140,37 +158,44 @@ static int env_overrides(const char *key) {
 
 /* parse KEY=VALUE lines; apply MOTIRIS_* vars as defaults.
  * Expansion is bounded and copies replacements before moving overlapping
- * inline defaults. Invalid/recursive entries are skipped with no value dump. */
+ * inline defaults. Invalid/recursive entries are skipped with no value dump;
+ * allocation failures abort the reload. */
 #define ENV_EXPANSION_MAX 64
+enum { ENV_EXPANSION_OK, ENV_EXPANSION_INVALID, ENV_EXPANSION_NOMEM };
 static int expand_var(char *v, size_t cap) {
   for (int expansions = 0; expansions < ENV_EXPANSION_MAX; expansions++) {
     char *dollar = strchr(v, '$');
-    if (!dollar || dollar[1] != '{') return 0;
+    if (!dollar || dollar[1] != '{') return ENV_EXPANSION_OK;
     char *end = strchr(dollar, '}');
-    if (!end) return -1;
+    if (!end) return ENV_EXPANSION_INVALID;
     *end = '\0';
     char *name = dollar + 2;
     const char *dflt = NULL;
     char *dash = strstr(name, ":-");
     if (dash) { *dash = '\0'; dflt = dash + 2; }
-    if (!*name) return -1;
+    if (!*name) return ENV_EXPANSION_INVALID;
     const char *val = getenv(name);
     const char *use = (val && *val) ? val : (dflt ? dflt : "");
     size_t used = strlen(use), tail = strlen(end + 1);
-    if (used + tail + (size_t)(dollar - v) + 1 > cap) return -1;
+    if (used + tail + (size_t)(dollar - v) + 1 > cap)
+      return ENV_EXPANSION_INVALID;
     char *replacement = malloc(used + 1);
-    if (!replacement) return -1;
+    if (!replacement) return ENV_EXPANSION_NOMEM;
     memcpy(replacement, use, used + 1);
     memmove(dollar + used, end + 1, tail + 1);
     memcpy(dollar, replacement, used);
     free(replacement);
   }
-  return -1;
+  return ENV_EXPANSION_INVALID;
 }
 
-static void load_env_file(const char *path) {
+static int load_env_file(const char *path) {
   FILE *f = fopen(path, "r");
-  if (!f) return;
+  if (!f) {
+    if (errno == ENOENT) return 0;
+    fprintf(stderr, "motiris: %s: unable to open env file; reload aborted\n", path);
+    return -1;
+  }
   char line[4096];
   while (fgets(line, sizeof line, f)) {
     if (!strchr(line, '\n') && !feof(f)) {
@@ -191,14 +216,27 @@ static void load_env_file(const char *path) {
     while (*v == ' ' || *v == '\t') v++;
     size_t vl = strlen(v);
     while (vl && (v[vl - 1] == '\n' || v[vl - 1] == '\r')) v[--vl] = '\0';
-    if (expand_var(v, sizeof line - (size_t)(v - line))) {
+    int expansion = expand_var(v, sizeof line - (size_t)(v - line));
+    if (expansion == ENV_EXPANSION_NOMEM) {
+      fprintf(stderr, "motiris: %s: expansion allocation failed; reload aborted\n",
+              path);
+      fclose(f);
+      return -1;
+    }
+    if (expansion != ENV_EXPANSION_OK) {
       fprintf(stderr, "motiris: %s: invalid or recursive expansion skipped\n",
               path);
       continue;
     }
     if (!strncmp(k, "MOTIRIS_", 8) && *v) setenv_default(k, v);
   }
+  if (ferror(f)) {
+    fprintf(stderr, "motiris: %s: env file read failed; reload aborted\n", path);
+    fclose(f);
+    return -1;
+  }
   fclose(f);
+  return 0;
 }
 
 void motiris_load_env(void) {
@@ -207,8 +245,10 @@ void motiris_load_env(void) {
   size_t n = strlen(d) + 16;
   char *p = malloc(n);
   snprintf(p, n, "%s/env", d);
-  load_env_file(p);
-  finish_file_env_reload();
+  if (load_env_file(p))
+    abort_file_env_reload();
+  else
+    finish_file_env_reload();
   free(p);
   free(d);
 }

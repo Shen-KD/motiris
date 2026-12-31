@@ -60,6 +60,52 @@ int __wrap_setenv(const char *key, const char *value, int overwrite) {
   return __real_setenv(key, value, overwrite);
 }
 
+static size_t fail_malloc_size;
+static int fail_env_open, fail_fgets_after = -1;
+static int malloc_failure_count, open_failure_count, read_failure_count;
+static FILE *failed_fgets_stream;
+
+void *__real_malloc(size_t size);
+void *__wrap_malloc(size_t size) {
+  if (fail_malloc_size && size == fail_malloc_size) {
+    malloc_failure_count++;
+    errno = ENOMEM;
+    return NULL;
+  }
+  return __real_malloc(size);
+}
+
+FILE *__real_fopen(const char *path, const char *mode);
+FILE *__wrap_fopen(const char *path, const char *mode) {
+  if (fail_env_open) {
+    open_failure_count++;
+    errno = EACCES;
+    return NULL;
+  }
+  return __real_fopen(path, mode);
+}
+
+char *__real_fgets(char *line, int size, FILE *stream);
+char *__wrap_fgets(char *line, int size, FILE *stream) {
+  if (fail_fgets_after >= 0) {
+    if (!fail_fgets_after) {
+      fail_fgets_after = -1;
+      failed_fgets_stream = stream;
+      read_failure_count++;
+      errno = EIO;
+      return NULL;
+    }
+    fail_fgets_after--;
+  }
+  return __real_fgets(line, size, stream);
+}
+
+int __real_ferror(FILE *stream);
+int __wrap_ferror(FILE *stream) {
+  if (stream == failed_fgets_stream) return 1;
+  return __real_ferror(stream);
+}
+
 static void *observe_key(void *unused) {
   (void)unused;
   pthread_mutex_lock(&observer_lock);
@@ -213,6 +259,72 @@ static int failed_replacement_case(const char *root, int fail_strdup) {
   return 0;
 }
 
+static int aborted_reload_case(const char *root, int kind) {
+  const char *kind_name = kind == 0 ? "expand-malloc" : kind == 1 ? "open" : "read";
+  const char *source = "expanded-value";
+  char empty_home[1024], old_home[1024], new_home[1024];
+  char empty_name[64], old_name[64], new_name[64];
+  const char *old_env =
+      "MOTIRIS_ABORT_FIRST=old-first\n"
+      "MOTIRIS_ABORT_KEEP=old-keep\n"
+      "MOTIRIS_ABORT_LAST=old-last\n";
+  const char *new_env =
+      "MOTIRIS_ABORT_FIRST=new-first\n"
+      "MOTIRIS_ABORT_KEEP=${MOTIRIS_EXPANSION_SOURCE}\n"
+      "MOTIRIS_ABORT_LAST=new-last\n";
+  snprintf(empty_name, sizeof empty_name, "abort-%s-empty", kind_name);
+  snprintf(old_name, sizeof old_name, "abort-%s-old", kind_name);
+  snprintf(new_name, sizeof new_name, "abort-%s-new", kind_name);
+  CHECK(!make_case(empty_home, sizeof empty_home, root, empty_name, "", "{}") &&
+        !make_case(old_home, sizeof old_home, root, old_name, old_env, "{}") &&
+        !make_case(new_home, sizeof new_home, root, new_name, new_env, "{}"),
+        "create aborted reload cases");
+  CHECK(!load_from(empty_home), "clear provenance before aborted reload");
+  CHECK(!load_from(old_home), "load old values before aborted reload");
+  CHECK(!setenv("MOTIRIS_EXPANSION_SOURCE", source, 1), "set expansion source");
+
+  if (kind == 0) {
+    fail_malloc_size = strlen(source) + 1;
+    malloc_failure_count = 0;
+  } else if (kind == 1) {
+    fail_env_open = 1;
+    open_failure_count = 0;
+  } else {
+    fail_fgets_after = 1; /* Apply the first line, then fail the second read. */
+    read_failure_count = 0;
+  }
+  CHECK(!load_from(new_home), "reload with injected expansion or I/O failure");
+  fail_malloc_size = 0;
+  fail_env_open = 0;
+  fail_fgets_after = -1;
+  failed_fgets_stream = NULL;
+  int failure_count = kind == 0 ? malloc_failure_count :
+                      kind == 1 ? open_failure_count : read_failure_count;
+  CHECK(failure_count == 1, "expansion or I/O failure not injected exactly once");
+  const char *first = getenv("MOTIRIS_ABORT_FIRST");
+  const char *keep = getenv("MOTIRIS_ABORT_KEEP");
+  const char *last = getenv("MOTIRIS_ABORT_LAST");
+  CHECK(first && !strcmp(first, "old-first"),
+        "aborted reload committed a partial first-key update");
+  CHECK(keep && !strcmp(keep, "old-keep"),
+        "aborted reload removed the key whose expansion or read failed");
+  CHECK(last && !strcmp(last, "old-last"),
+        "aborted reload removed an unread old key");
+
+  CHECK(!load_from(new_home), "retry after aborted reload");
+  first = getenv("MOTIRIS_ABORT_FIRST");
+  keep = getenv("MOTIRIS_ABORT_KEEP");
+  last = getenv("MOTIRIS_ABORT_LAST");
+  CHECK(first && !strcmp(first, "new-first") && keep && !strcmp(keep, source) &&
+        last && !strcmp(last, "new-last"),
+        "aborted reload corrupted old file provenance");
+  CHECK(!load_from(empty_home), "clear keys after successful retry");
+  CHECK(!getenv("MOTIRIS_ABORT_FIRST") && !getenv("MOTIRIS_ABORT_KEEP") &&
+        !getenv("MOTIRIS_ABORT_LAST"), "successful retry left stale provenance");
+  CHECK(!unsetenv("MOTIRIS_EXPANSION_SOURCE"), "clear expansion source");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   char root[] = "/tmp/motiris-env-reload-XXXXXX";
   char a[1024], b[1024], c[1024];
@@ -221,6 +333,12 @@ int main(int argc, char **argv) {
     return failed_replacement_case(root, 1);
   if (argc == 2 && !strcmp(argv[1], "setenv-failure"))
     return failed_replacement_case(root, 0);
+  if (argc == 2 && !strcmp(argv[1], "expand-malloc-failure"))
+    return aborted_reload_case(root, 0);
+  if (argc == 2 && !strcmp(argv[1], "open-failure"))
+    return aborted_reload_case(root, 1);
+  if (argc == 2 && !strcmp(argv[1], "read-failure"))
+    return aborted_reload_case(root, 2);
   CHECK(argc == 1, "unknown test selector");
   CHECK(!make_case(a, sizeof a, root, "a",
                    "MOTIRIS_API_KEY=key-A\n"
@@ -297,7 +415,10 @@ int main(int argc, char **argv) {
   CHECK(!rotation_case(root), "64-to-64 distinct-key rotation");
   CHECK(!failed_replacement_case(root, 1), "strdup failure preserves old entry");
   CHECK(!failed_replacement_case(root, 0), "setenv failure preserves old entry");
+  CHECK(!aborted_reload_case(root, 0), "expansion malloc failure aborts reload");
+  CHECK(!aborted_reload_case(root, 1), "non-ENOENT open failure aborts reload");
+  CHECK(!aborted_reload_case(root, 2), "read failure aborts reload");
 
-  puts("config-env-reload: rotation and replacement-failure ownership passed");
+  puts("config-env-reload: rotation, failure retention and abort rollback passed");
   return 0;
 }
