@@ -466,14 +466,17 @@ sys.stdout.buffer.write(body + b"\\n__MOTIRIS_HTTP_STATUS__:200")
             if env_failures:
                 raise AssertionError("; ".join(env_failures))
 
-            # A short secret must not scrub unrelated values merely because they
-            # contain the same byte. Empty secrets disable value filtering, while
-            # long secrets still scrub complete and embedded copies.
-            for label, secret in (("short", "a"), ("empty", ""), ("long", CANARY)):
+            # Every non-empty selected secret must be scrubbed wherever embedded,
+            # including all short lengths. Empty secrets disable value filtering.
+            for label, secret in (
+                    *[("short-%d" % length, "ABCDEFG"[:length])
+                      for length in range(1, 8)],
+                    ("empty", ""), ("long", CANARY)):
                 if (root / "config.json").exists():
                     (root / "config.json").unlink()
                 boundary_env = observed_env.copy()
                 boundary_env.update({
+                    "PATH": "/usr/bin:/bin",
                     "MOTIRIS_API_KEY": secret,
                     "ISSUE_86_EXACT_SECRET": secret,
                     "ISSUE_86_SECRET_COPY": "prefix-" + secret + "-suffix",
@@ -483,12 +486,10 @@ sys.stdout.buffer.write(body + b"\\n__MOTIRIS_HTTP_STATUS__:200")
                 expect_ok(invoke(provider, boundary_env, key=None))
                 record = json.loads(trace.read_text())
                 values = record["env"].values()
-                if secret and any(value == secret for value in values):
-                    raise AssertionError(label + " exact secret copy reached child env")
-                if len(secret) >= 8 and any(secret in value for value in values):
-                    raise AssertionError(label + " embedded secret copy reached child env")
+                if secret and any(secret in value for value in values):
+                    raise AssertionError(label + " secret copy reached child env")
                 expected_copy = "prefix-" + secret + "-suffix"
-                if len(secret) < 8 and record["env"].get("ISSUE_86_SECRET_COPY") != expected_copy:
+                if not secret and record["env"].get("ISSUE_86_SECRET_COPY") != expected_copy:
                     raise AssertionError(label + " secret over-scrubbed an embedded copy")
                 for name in ("PATH", "HOME", "MOTIRIS_CURL", "SPAWN_TRACE",
                              "CURL_CA_BUNDLE", "ISSUE_86_KEEP"):
