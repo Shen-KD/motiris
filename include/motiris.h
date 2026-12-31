@@ -239,7 +239,9 @@ const char *motiris_api_key(MotirisAgent *a);
 
 /* ---- centralized config: $HOME/.motiris/{env,config.json,AGENTS.md,SOUL.md}
  * and skills/<name>/SKILL.md ---- */
-void motiris_load_env(void);                  /* call before new() */
+/* Load before new(). Reloads replace only values still owned by the previous
+ * env-file load; later explicit shell changes always win and are preserved. */
+void motiris_load_env(void);
 void motiris_apply_config(MotirisAgent *a);   /* preserves pre-disabled tools */
 int  motiris_init_config(void);               /* write templates */
 /* Atomically update one whitelisted scalar config.json key. Prints only the

@@ -39,29 +39,61 @@ static char *config_dir(void) {
   return p;
 }
 
-/* Only keys whose provenance changes config.json precedence need tracking. */
-static char file_envs[3][32];
+/* Track every value injected by the env file, not only precedence keys.
+ * Values let a later reload distinguish library-owned entries from explicit
+ * shell changes. The table is bounded; untracked entries fail closed. */
+#define ENV_FILE_MAX_KEYS 64
+#define ENV_FILE_KEY_MAX 128
+struct file_env {
+  char *key;
+  char *value;
+};
+static struct file_env file_envs[ENV_FILE_MAX_KEYS];
 static int n_file_envs;
 
-static int precedence_key(const char *key) {
-  return !strcmp(key, "MOTIRIS_MODEL") ||
-         !strcmp(key, "MOTIRIS_BASE_URL") ||
-         !strcmp(key, "MOTIRIS_GOAL_CHECK");
+static void clear_file_envs(void) {
+  for (int i = 0; i < n_file_envs; i++) {
+    const char *current = getenv(file_envs[i].key);
+    if (current && !strcmp(current, file_envs[i].value))
+      unsetenv(file_envs[i].key);
+    free(file_envs[i].key);
+    free(file_envs[i].value);
+  }
+  n_file_envs = 0;
 }
 
 static void setenv_default(const char *key, const char *val) {
-  if (val && *val && !getenv(key)) {
-    setenv(key, val, 0);
-    if (precedence_key(key) && n_file_envs < 3)
-      snprintf(file_envs[n_file_envs++], 32, "%.31s", key);
+  if (!val || !*val || getenv(key)) return;
+  if (strlen(key) >= ENV_FILE_KEY_MAX || n_file_envs >= ENV_FILE_MAX_KEYS) {
+    fprintf(stderr, "motiris: env file key limit reached; entry skipped\n");
+    return;
   }
+  char *owned_key = strdup(key);
+  char *owned_value = strdup(val);
+  if (!owned_key || !owned_value) {
+    free(owned_key);
+    free(owned_value);
+    fprintf(stderr, "motiris: unable to retain env file entry\n");
+    return;
+  }
+  if (setenv(key, val, 1)) {
+    free(owned_key);
+    free(owned_value);
+    fprintf(stderr, "motiris: unable to apply env file entry\n");
+    return;
+  }
+  file_envs[n_file_envs].key = owned_key;
+  file_envs[n_file_envs].value = owned_value;
+  n_file_envs++;
 }
 
-/* 1 = shell-exported (wins over config.json); 0 = unset or from env file */
+/* 1 = shell-exported (wins over config.json); 0 = unset or unchanged file value */
 static int env_overrides(const char *key) {
-  if (!getenv(key)) return 0;
+  const char *current = getenv(key);
+  if (!current) return 0;
   for (int i = 0; i < n_file_envs; i++)
-    if (!strcmp(file_envs[i], key)) return 0;
+    if (!strcmp(file_envs[i].key, key))
+      return strcmp(current, file_envs[i].value) != 0;
   return 1;
 }
 
@@ -129,6 +161,7 @@ static void load_env_file(const char *path) {
 }
 
 void motiris_load_env(void) {
+  clear_file_envs();
   char *d = config_dir();
   size_t n = strlen(d) + 16;
   char *p = malloc(n);

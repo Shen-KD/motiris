@@ -120,6 +120,15 @@ test-shell: motiris
 test-provider-retry: motiris
 	python3 tests/provider_retry.py
 
+# Same-process env-file ownership across config-home reloads plus CLI expansion.
+test-config-env: motiris
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o build/config-env-reload \
+		tests/config_env_reload.c src/vendor/cJSON.o libmotiris_core.a \
+		$(LDFLAGS) $(THREAD_FLAGS)
+	build/config-env-reload
+	python3 tests/config_env.py
+
 test-browser-subagent: motiris
 	python3 tests/browser_subagent.py
 

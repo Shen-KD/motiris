@@ -382,6 +382,10 @@ Environment: `MOTIRIS_API_KEY`, `MOTIRIS_MODEL`, `MOTIRIS_BASE_URL`,
 `MOTIRIS_RESPONSE_MAX_BYTES`. Default endpoint:
 `https://api.openai.com/v1/chat/completions`.
 
+Calling `motiris_load_env()` again replaces only values still owned by the
+previous env-file load. Explicit shell changes are preserved, and switching
+`MOTIRIS_HOME` cannot retain credentials or model settings from the old home.
+
 Built-in tools (disable with `--no-tools`):
 
 - `shell(command)` — run `/bin/sh -c`, returning bounded stdout/stderr plus
