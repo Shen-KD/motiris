@@ -198,6 +198,11 @@ static uint32_t utf8DecodeChar(const char *s, size_t remaining, size_t *len) {
         if ((p[i] & 0xC0) != 0x80) return p[0];
         cp = (cp << 6) | (p[i] & 0x3F);
     }
+    if ((need == 2 && cp < 0x80) ||
+        (need == 3 && cp < 0x800) ||
+        (need == 4 && cp < 0x10000) ||
+        (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF)
+        return p[0];
     *len = need;
     return cp;
 }
@@ -2147,25 +2152,38 @@ static char *linenoiseEditEscape(struct linenoiseState *l) {
 
 static char *linenoiseEditKey(struct linenoiseState *l, char c);
 
-/* Finish a UTF-8 character whose lead byte was seen in an earlier call.
- * Invalid continuation bytes terminate a one-byte invalid sequence and are
- * then processed normally, including Enter on truncated terminal input. */
-static char *linenoiseEditUTF8(struct linenoiseState *l) {
+/* Consume only the lead byte of an invalid sequence. The remaining bytes are
+ * returned to linenoiseEditKey's fixed-size replay queue as raw input. */
+static char *linenoiseEditReplayInvalid(struct linenoiseState *l, size_t len,
+                                        char *replay, size_t *replay_len) {
+    char invalid = l->utf8_buf[0];
+    memcpy(replay,l->utf8_buf+1,len-1);
+    *replay_len = len-1;
+    l->utf8_len = l->utf8_need = 0;
+    if (linenoiseEditInsert(l,&invalid,1)) return NULL;
+    return linenoiseEditMore;
+}
+
+/* Finish a UTF-8 character whose lead byte was seen in an earlier call. No
+ * recursive key dispatch is needed: at most three raw bytes are replayed by
+ * the caller, including Enter on truncated terminal input. */
+static char *linenoiseEditUTF8(struct linenoiseState *l, char *replay,
+                               size_t *replay_len) {
+    *replay_len = 0;
     while (l->utf8_len < l->utf8_need) {
         int rc = linenoiseReadByte(l,l->utf8_buf+l->utf8_len);
         if (rc != 1) return rc == 0 ? linenoiseEditMore : NULL;
-        if (((unsigned char)l->utf8_buf[l->utf8_len] & 0xC0) != 0x80) {
-            char next = l->utf8_buf[l->utf8_len];
-            char invalid = l->utf8_buf[0];
-            l->utf8_len = l->utf8_need = 0;
-            if (linenoiseEditInsert(l,&invalid,1)) return NULL;
-            return linenoiseEditKey(l,next);
-        }
+        if (((unsigned char)l->utf8_buf[l->utf8_len] & 0xC0) != 0x80)
+            return linenoiseEditReplayInvalid(l,l->utf8_len+1,replay,replay_len);
         l->utf8_len++;
     }
 
     {
         size_t len = l->utf8_need;
+        size_t decoded_len;
+        utf8DecodeChar(l->utf8_buf,len,&decoded_len);
+        if (decoded_len != len)
+            return linenoiseEditReplayInvalid(l,len,replay,replay_len);
         l->utf8_len = l->utf8_need = 0;
         if (linenoiseEditInsert(l,l->utf8_buf,len)) return NULL;
     }
@@ -2205,7 +2223,7 @@ char *linenoiseEditFeed(struct linenoiseState *l) {
      * changes the mode in the middle of a sequence). */
     if (l->in_paste) return linenoiseEditPaste(l);
     if (l->escape_len) return linenoiseEditEscape(l);
-    if (l->utf8_len) return linenoiseEditUTF8(l);
+    if (l->utf8_len) return linenoiseEditKey(l,0);
 
     rc = linenoiseReadByte(l,&c);
     if (rc == 0) return linenoiseEditMore;
@@ -2214,6 +2232,18 @@ char *linenoiseEditFeed(struct linenoiseState *l) {
 }
 
 static char *linenoiseEditKey(struct linenoiseState *l, char c) {
+    char replay[4];
+    size_t replay_len = 0;
+    size_t replay_pos = 0;
+
+    for (;;) {
+    if (l->utf8_len) {
+        char *result = linenoiseEditUTF8(l,replay,&replay_len);
+        if (result != linenoiseEditMore || replay_len == 0) return result;
+        replay_pos = 0;
+    }
+    if (replay_pos < replay_len) c = replay[replay_pos++];
+
     /* Only autocomplete when the callback is set. completeLine()
      * returns the character to be handled next, or zero when the
      * key was consumed to navigate completions. In nonblocking mode ESC
@@ -2317,7 +2347,7 @@ static char *linenoiseEditKey(struct linenoiseState *l, char c) {
                 l->utf8_buf[0] = c;
                 l->utf8_len = 1;
                 l->utf8_need = utf8len;
-                return linenoiseEditUTF8(l);
+                continue;
             }
         }
         break;
@@ -2349,11 +2379,13 @@ static char *linenoiseEditKey(struct linenoiseState *l, char c) {
         linenoiseEditDeletePrevWord(l);
         break;
     }
+    if (replay_pos < replay_len) continue;
     return linenoiseEditMore;
+    }
 }
 
-/* This is part of the multiplexed linenoise API. See linenoiseEditStart()
- * for more information. This function is called when linenoiseEditFeed()
+/* This is part of the multiplexed linenoise API. See the top
+ * comment on linenoiseEditStart() for more information. This function is called when linenoiseEditFeed()
  * returns something different than NULL. At this point the user input
  * is in the buffer, and we can restore the terminal in normal mode. */
 void linenoiseEditStop(struct linenoiseState *l) {
