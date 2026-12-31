@@ -385,13 +385,42 @@ int main(int argc, char **argv) {
                 executable = directory / "curl"
                 executable.symlink_to(recorder)
                 probe_env["MOTIRIS_CURL"] = str(executable)
-            expect_ok(invoke(provider, probe_env, key=None,
-                             url_suffix=url_suffix))
-            if secret.encode() in trace.read_bytes():
-                failures.append(label)
+            proc = invoke(provider, probe_env, key=None,
+                          url_suffix=url_suffix)
+            if kind == "url":
+                expect_ok(proc)
+                if secret.encode() in trace.read_bytes():
+                    failures.append(label)
+            elif (proc.returncode <= 0 or trace.exists() or
+                  "curl arguments would expose the selected credential"
+                  not in proc.stderr):
+                failures.append(label + "-not-fail-closed")
+    # A native interpreter observes the script path which the kernel inserts
+    # between its own argv[0] and curl's explicit --config arguments.
+    shebang_directory = root / ("shebang-" + CANARY)
+    shebang_directory.mkdir()
+    shebang_helper = shebang_directory / "curl"
+    write_executable(shebang_helper, "#!" + str(recorder) + "\n")
+    trace = root / "shebang-final-script-argv.bin"
+    probe_env = env.copy()
+    probe_env.update({
+        "PATH": "/usr/bin:/bin",
+        "MOTIRIS_API_KEY": CANARY,
+        "MOTIRIS_CURL": str(shebang_helper),
+        "SPAWN_ARGV_TRACE": str(trace),
+    })
+    proc = invoke(provider, probe_env, key=None)
+    observed = trace.read_bytes().split(b"\0") if trace.exists() else []
+    if str(shebang_helper).encode() in observed:
+        failures.append("shebang-final-script-argv")
+    elif (proc.returncode <= 0 or trace.exists() or
+          "curl arguments would expose the selected credential" not in proc.stderr):
+        failures.append("shebang-final-script-argv-not-fail-closed")
+
     if failures:
         raise AssertionError(
-            "selected secret reached spawned curl argv: " + ", ".join(failures))
+            "spawned-curl argv/executable credential checks failed: " +
+            ", ".join(failures))
 
 
 def main():

@@ -912,17 +912,20 @@ static char *spawn_curl(const char *url, const char *auth,
   const char *secret = auth && !strncmp(auth, auth_prefix, sizeof auth_prefix - 1)
       ? auth + sizeof auth_prefix - 1 : NULL;
   if (secret && *secret) {
-    for (int i = 0; argv[i]; i++) {
-      if (strstr(argv[i], secret)) {
-        close(inpipe[0]); close(inpipe[1]);
-        close(outpipe[0]); close(outpipe[1]);
-        close(cfgpipe[0]); close(cfgpipe[1]);
-        free(curl);
-        free(child_env);
-        free(config);
-        if (err) *err = strdup("curl arguments would expose the selected credential");
-        return NULL;
-      }
+    /* A shebang interpreter receives the script path from the kernel. */
+    int exposed = strstr(curl, secret) != NULL;
+    for (int i = 0; argv[i] && !exposed; i++) {
+      if (strstr(argv[i], secret)) exposed = 1;
+    }
+    if (exposed) {
+      close(inpipe[0]); close(inpipe[1]);
+      close(outpipe[0]); close(outpipe[1]);
+      close(cfgpipe[0]); close(cfgpipe[1]);
+      free(curl);
+      free(child_env);
+      free(config);
+      if (err) *err = strdup("curl arguments would expose the selected credential");
+      return NULL;
     }
   }
 
