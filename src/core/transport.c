@@ -813,6 +813,15 @@ static char *spawn_curl(const char *url, const char *auth,
       if (err) *err = strdup("curl config pipe setup failed");
       return NULL;
     }
+    int cfg_read = fcntl(cfgpipe[0], F_DUPFD_CLOEXEC, 3);
+    if (cfg_read < 0) {
+      close(cfgpipe[0]); close(cfgpipe[1]);
+      free(config);
+      if (err) *err = strdup("curl config pipe setup failed");
+      return NULL;
+    }
+    close(cfgpipe[0]);
+    cfgpipe[0] = cfg_read;
     char *p = config;
     p += sprintf(p, "header = \"");
     for (const char *s = auth; *s; s++) {
@@ -889,9 +898,12 @@ static char *spawn_curl(const char *url, const char *auth,
   if (pid == 0) { /* child: async-signal-safe operations only */
     dup2(inpipe[0], 0);
     dup2(outpipe[1], 1);
-    close(inpipe[0]); close(inpipe[1]);
-    close(outpipe[0]); close(outpipe[1]);
-    if (cfgpipe[1] >= 0) close(cfgpipe[1]);
+    /* A low pipe fd may now be the redirected stdin or stdout. */
+    if (inpipe[0] > 1) close(inpipe[0]);
+    if (inpipe[1] > 1) close(inpipe[1]);
+    if (outpipe[0] > 1) close(outpipe[0]);
+    if (outpipe[1] > 1) close(outpipe[1]);
+    if (cfgpipe[1] > 1) close(cfgpipe[1]);
     if (cfgpipe[0] >= 0) {
       int flags = fcntl(cfgpipe[0], F_GETFD, 0);
       if (flags < 0 || fcntl(cfgpipe[0], F_SETFD, flags & ~FD_CLOEXEC) < 0)

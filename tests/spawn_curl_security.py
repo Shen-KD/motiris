@@ -54,12 +54,18 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def execute(command, env, input_text=None):
+def close_stdin_stdout():
+    os.close(0)
+    os.close(1)
+
+
+def execute(command, env, input_text=None, preexec_fn=None):
     proc = subprocess.Popen(
         command, cwd=str(ROOT), env=env,
         stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        encoding="utf-8", errors="replace", start_new_session=True)
+        encoding="utf-8", errors="replace", start_new_session=True,
+        preexec_fn=preexec_fn)
     try:
         stdout, stderr = proc.communicate(input=input_text, timeout=8)
     except subprocess.TimeoutExpired as exc:
@@ -73,7 +79,7 @@ def execute(command, env, input_text=None):
     return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
-def invoke(provider, env, key=CANARY):
+def invoke(provider, env, key=CANARY, close_stdio=False):
     url = "http://127.0.0.1:%d/v1/chat/completions" % provider.server_port
     command = [str(BINARY), "-p", "spawn security", "-b", url]
     if key is not None:
@@ -81,7 +87,8 @@ def invoke(provider, env, key=CANARY):
     command += [
         "--transport", "curl", "--no-tools", "--no-plugin", "--max-steps", "1",
     ]
-    return execute(command, env)
+    return execute(command, env,
+                   preexec_fn=close_stdin_stdout if close_stdio else None)
 
 
 def expect_ok(proc):
@@ -104,6 +111,7 @@ def check_unrelated_exec_fds(provider, env, root):
     source.write_text(r'''#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -129,6 +137,24 @@ int pipe2(int fds[2], int flags) {
     cfg_read = fds[0];
     cfg_write = fds[1];
   }
+  return result;
+}
+
+int fcntl(int fd, int cmd, ...) {
+  static int (*real_fcntl)(int, int, ...);
+  if (!real_fcntl) real_fcntl = dlsym(RTLD_NEXT, "fcntl");
+  va_list args;
+  va_start(args, cmd);
+  int result;
+  if (cmd == F_GETFD || cmd == F_GETFL) {
+    result = real_fcntl(fd, cmd);
+  } else {
+    int argument = va_arg(args, int);
+    result = real_fcntl(fd, cmd, argument);
+  }
+  va_end(args);
+  if (cmd == F_DUPFD_CLOEXEC && fd == cfg_read && result >= 0)
+    cfg_read = result;
   return result;
 }
 
@@ -325,6 +351,15 @@ def main():
             expect_ok(invoke(provider, env))
             if provider.authorization != ["Bearer " + CANARY]:
                 raise AssertionError("real curl did not receive exactly one test credential")
+
+            # Closed standard descriptors must not alias the protected config fd.
+            closed = invoke(provider, env, close_stdio=True)
+            if (closed.returncode or
+                    provider.authorization != ["Bearer " + CANARY] * 2):
+                raise AssertionError(
+                    "authenticated spawned-curl failed with stdin/stdout closed: "
+                    "rc=%d\nstderr=%s\nrequests=%d" %
+                    (closed.returncode, closed.stderr, len(provider.authorization)))
 
             check_unrelated_exec_fds(provider, env, root)
             check_async_safe_child(provider, env, root)
