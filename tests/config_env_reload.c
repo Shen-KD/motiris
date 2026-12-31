@@ -46,11 +46,18 @@ int __wrap_unsetenv(const char *key) {
 static const char *fail_strdup_value;
 static const char *fail_setenv_key;
 static int fail_setenv_after;
-static int strdup_failure_count;
+static int fail_config_dir_strdup;
+static int strdup_failure_count, config_dir_strdup_failure_count;
 static int setenv_failure_count;
 
 char *__real_strdup(const char *value);
 char *__wrap_strdup(const char *value) {
+  const char *home = getenv("MOTIRIS_HOME");
+  if (fail_config_dir_strdup && home && !strcmp(value, home)) {
+    config_dir_strdup_failure_count++;
+    errno = ENOMEM;
+    return NULL;
+  }
   if (fail_strdup_value && !strcmp(value, fail_strdup_value)) {
     strdup_failure_count++;
     errno = ENOMEM;
@@ -355,6 +362,88 @@ static int aborted_reload_case(const char *root, int kind) {
   return 0;
 }
 
+static int commit_unsetenv_failure_case(const char *root) {
+  const char *key = "MOTIRIS_COMMIT_UNSET";
+  char empty_home[1024], old_home[1024], new_home[1024];
+  CHECK(!make_case(empty_home, sizeof empty_home, root, "commit-unset-empty", "",
+                   "{}") &&
+        !make_case(old_home, sizeof old_home, root, "commit-unset-old",
+                   "MOTIRIS_COMMIT_UNSET=old-commit\n", "{}") &&
+        !make_case(new_home, sizeof new_home, root, "commit-unset-new",
+                   "MOTIRIS_COMMIT_UNSET=new-commit\n", "{}"),
+        "create commit unsetenv failure cases");
+  CHECK(!load_from(empty_home), "clear provenance before commit failure");
+  CHECK(!load_from(old_home), "load old value before commit failure");
+
+  fail_unsetenv_key = key;
+  unsetenv_failure_count = 0;
+  CHECK(!load_from(empty_home), "commit deletion with injected unsetenv failure");
+  fail_unsetenv_key = NULL;
+  CHECK(unsetenv_failure_count == 1,
+        "commit unsetenv failure was not injected exactly once");
+  const char *value = getenv(key);
+  CHECK(value && !strcmp(value, "old-commit"),
+        "failed commit deletion removed the old environment value");
+
+  CHECK(!load_from(new_home), "replace value after failed commit deletion");
+  value = getenv(key);
+  CHECK(value && !strcmp(value, "new-commit"),
+        "failed commit deletion lost file provenance or created shell ownership");
+  CHECK(!load_from(empty_home), "retry deletion after failed commit deletion");
+  CHECK(!getenv(key), "successful commit retry left stale provenance");
+  return 0;
+}
+
+static int early_allocation_failure_case(const char *root, int kind) {
+  const char *kind_name = kind == 0 ? "config-dir-strdup" :
+                          kind == 1 ? "config-dir-malloc" : "env-path-malloc";
+  const char *key = "MOTIRIS_EARLY_ALLOC";
+  char empty_home[1024], old_home[1024], new_home[1024];
+  char empty_name[64], old_name[64], new_name[64];
+  snprintf(empty_name, sizeof empty_name, "early-%s-empty", kind_name);
+  snprintf(old_name, sizeof old_name, "early-%s-old", kind_name);
+  snprintf(new_name, sizeof new_name, "early-%s-new", kind_name);
+  CHECK(!make_case(empty_home, sizeof empty_home, root, empty_name, "", "{}") &&
+        !make_case(old_home, sizeof old_home, root, old_name,
+                   "MOTIRIS_EARLY_ALLOC=old-early\n", "{}") &&
+        !make_case(new_home, sizeof new_home, root, new_name,
+                   "MOTIRIS_EARLY_ALLOC=new-early\n", "{}"),
+        "create early allocation failure cases");
+  CHECK(!load_from(empty_home), "clear provenance before early allocation failure");
+  CHECK(!load_from(old_home), "load old value before early allocation failure");
+
+  malloc_failure_count = 0;
+  config_dir_strdup_failure_count = 0;
+  if (kind == 0) {
+    fail_config_dir_strdup = 1;
+    CHECK(!load_from(new_home), "reload with config_dir strdup failure");
+  } else if (kind == 1) {
+    CHECK(!setenv("HOME", root, 1) && !unsetenv("MOTIRIS_HOME"),
+          "select HOME fallback for config_dir malloc failure");
+    fail_malloc_size = strlen(root) + sizeof("/.motiris");
+    motiris_load_env();
+  } else {
+    fail_malloc_size = strlen(new_home) + sizeof("/env");
+    CHECK(!load_from(new_home), "reload with env path malloc failure");
+  }
+  fail_config_dir_strdup = 0;
+  fail_malloc_size = 0;
+  int failure_count = kind == 0 ? config_dir_strdup_failure_count :
+                      malloc_failure_count;
+  CHECK(failure_count == 1, "early allocation failure not injected exactly once");
+  const char *value = getenv(key);
+  CHECK(value && !strcmp(value, "old-early"),
+        "early allocation failure changed the old environment value");
+
+  CHECK(!load_from(new_home), "retry after early allocation failure");
+  value = getenv(key);
+  CHECK(value && !strcmp(value, "new-early"),
+        "early allocation failure lost old file provenance");
+  CHECK(!load_from(empty_home), "clear key after early allocation retry");
+  CHECK(!getenv(key), "early allocation retry left stale provenance");
+  return 0;
+}
+
 static int rollback_failure_case(const char *root, int existing_key) {
   const char *kind = existing_key ? "setenv" : "unsetenv";
   const char *source = "expanded-value";
@@ -436,6 +525,14 @@ int main(int argc, char **argv) {
     return rollback_failure_case(root, 1);
   if (argc == 2 && !strcmp(argv[1], "rollback-unsetenv-failure"))
     return rollback_failure_case(root, 0);
+  if (argc == 2 && !strcmp(argv[1], "commit-unsetenv-failure"))
+    return commit_unsetenv_failure_case(root);
+  if (argc == 2 && !strcmp(argv[1], "path-strdup-failure"))
+    return early_allocation_failure_case(root, 0);
+  if (argc == 2 && !strcmp(argv[1], "path-env-malloc-failure"))
+    return early_allocation_failure_case(root, 1);
+  if (argc == 2 && !strcmp(argv[1], "path-home-malloc-failure"))
+    return early_allocation_failure_case(root, 2);
   CHECK(argc == 1, "unknown test selector");
   CHECK(!make_case(a, sizeof a, root, "a",
                    "MOTIRIS_API_KEY=key-A\n"
@@ -517,6 +614,11 @@ int main(int argc, char **argv) {
   CHECK(!aborted_reload_case(root, 2), "read failure aborts reload");
   CHECK(!rollback_failure_case(root, 1), "setenv rollback failure reconciliation");
   CHECK(!rollback_failure_case(root, 0), "unsetenv rollback failure reconciliation");
+  CHECK(!commit_unsetenv_failure_case(root),
+        "commit unsetenv failure retains file provenance");
+  CHECK(!early_allocation_failure_case(root, 0), "config_dir strdup failure");
+  CHECK(!early_allocation_failure_case(root, 1), "env path malloc failure");
+  CHECK(!early_allocation_failure_case(root, 2), "config_dir HOME malloc failure");
 
   puts("config-env-reload: rotation, failure retention and abort rollback passed");
   return 0;

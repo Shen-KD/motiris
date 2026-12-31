@@ -16,6 +16,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #ifndef MOTIRIS_NO_FILESYSTEM
 #include <errno.h>
@@ -33,9 +34,16 @@ static char *config_dir(void) {
   if (h && *h) return strdup(h);
   const char *home = getenv("HOME");
   if (!home) home = ".";
-  size_t n = strlen(home) + 16;
+  size_t home_len = strlen(home);
+  if (home_len > SIZE_MAX - sizeof("/.motiris")) return NULL;
+  size_t n = home_len + sizeof("/.motiris");
   char *p = malloc(n);
-  snprintf(p, n, "%s/.motiris", home);
+  if (!p) return NULL;
+  int written = snprintf(p, n, "%s/.motiris", home);
+  if (written < 0 || (size_t)written >= n) {
+    free(p);
+    return NULL;
+  }
   return p;
 }
 
@@ -76,12 +84,20 @@ static void begin_file_env_reload(void) {
 }
 
 static void finish_file_env_reload(void) {
+  struct file_env retained[ENV_FILE_TRACK_MAX_KEYS];
+  int n_retained = 0;
   for (int i = 0; i < n_file_envs; i++) {
     int staged = staged_file_env_index(file_envs[i].key);
     if (staged < 0) {
       const char *current = getenv(file_envs[i].key);
-      if (current && !strcmp(current, file_envs[i].value))
-        unsetenv(file_envs[i].key);
+      if (current && !strcmp(current, file_envs[i].value) &&
+          unsetenv(file_envs[i].key)) {
+        retained[n_retained++] = file_envs[i];
+        fprintf(stderr,
+                "motiris: unable to remove env file entry %.127s; "
+                "retaining actual value provenance\n", file_envs[i].key);
+        continue;
+      }
     }
     if (staged < 0 || !staged_file_envs[staged].retain_current) {
       free(file_envs[i].key);
@@ -90,7 +106,9 @@ static void finish_file_env_reload(void) {
   }
   for (int i = 0; i < n_staged_file_envs; i++)
     file_envs[i] = staged_file_envs[i].env;
-  n_file_envs = n_staged_file_envs;
+  for (int i = 0; i < n_retained; i++)
+    file_envs[n_staged_file_envs + i] = retained[i];
+  n_file_envs = n_staged_file_envs + n_retained;
   n_staged_file_envs = 0;
 }
 
@@ -269,11 +287,26 @@ static int load_env_file(const char *path) {
 }
 
 void motiris_load_env(void) {
-  begin_file_env_reload();
   char *d = config_dir();
-  size_t n = strlen(d) + 16;
+  if (!d) return;
+  size_t dir_len = strlen(d);
+  if (dir_len > SIZE_MAX - sizeof("/env")) {
+    free(d);
+    return;
+  }
+  size_t n = dir_len + sizeof("/env");
   char *p = malloc(n);
-  snprintf(p, n, "%s/env", d);
+  if (!p) {
+    free(d);
+    return;
+  }
+  int written = snprintf(p, n, "%s/env", d);
+  if (written < 0 || (size_t)written >= n) {
+    free(p);
+    free(d);
+    return;
+  }
+  begin_file_env_reload();
   if (load_env_file(p))
     abort_file_env_reload();
   else
@@ -353,9 +386,24 @@ static void load_system_documents(MotirisAgent *a, const char *dir) {
 void motiris_apply_config(MotirisAgent *a) {
   int tools_forced_off = !motiris_tools_enabled(a);
   char *d = config_dir();
-  size_t n = strlen(d) + 32;
+  if (!d) return;
+  size_t dir_len = strlen(d);
+  if (dir_len > SIZE_MAX - sizeof("/config.json")) {
+    free(d);
+    return;
+  }
+  size_t n = dir_len + sizeof("/config.json");
   char *p = malloc(n);
-  snprintf(p, n, "%s/config.json", d);
+  if (!p) {
+    free(d);
+    return;
+  }
+  int written = snprintf(p, n, "%s/config.json", d);
+  if (written < 0 || (size_t)written >= n) {
+    free(p);
+    free(d);
+    return;
+  }
   FILE *f = fopen(p, "r");
   if (!f) { load_system_documents(a, d); free(p); free(d); return; }
   fseek(f, 0, SEEK_END);
