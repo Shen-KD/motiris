@@ -580,6 +580,71 @@ static void check_skill_parent_race(void) {
   if (rmdir(path) || rmdir(replacement)) die("clean replacement skills");
 }
 
+static void check_root_path_forms(const char *ws, const char *victim,
+                                  const char *original) {
+  char cwd[PATH_MAX], parent[PATH_MAX], root[PATH_MAX];
+  if (!getcwd(cwd, sizeof cwd)) die("save current directory");
+  snprintf(parent, sizeof parent, "%s", ws);
+  char *slash = strrchr(parent, '/');
+  if (!slash || slash == parent) die("locate workspace parent");
+  *slash = '\0';
+  const char *name = slash + 1;
+  if (chdir(parent)) die("enter workspace parent");
+
+  if (setenv("MOTIRIS_WORKSPACE", name, 1)) die("set relative workspace");
+  char *result = call_read(victim);
+  expect_read_content(result, original);
+  free(result);
+
+  snprintf(root, sizeof root, "./%s/.", name);
+  if (setenv("MOTIRIS_WORKSPACE", root, 1)) die("set relative dot workspace");
+  result = call_read(victim);
+  expect_read_content(result, original);
+  free(result);
+
+  snprintf(root, sizeof root, "%s/.", ws);
+  if (setenv("MOTIRIS_WORKSPACE", root, 1)) die("set absolute dot workspace");
+  result = call_read(victim);
+  expect_read_content(result, original);
+  free(result);
+
+  errno = 0;
+  int fd = motiris_workspace_open("/work/.", "/work-other/file", O_RDONLY);
+  if (fd >= 0) close(fd);
+  if (fd >= 0 || errno != EACCES) die("normalized workspace prefix boundary");
+
+  if (chdir(cwd)) die("restore current directory");
+  if (setenv("MOTIRIS_WORKSPACE", ws, 1)) die("restore absolute workspace");
+}
+
+static void check_search_only_directory(const char *ws) {
+  static const char expected[] = "SEARCH-ONLY-CONTENT";
+  char dir[PATH_MAX], path[PATH_MAX + 16];
+  snprintf(dir, sizeof dir, "%s/search-only", ws);
+  snprintf(path, sizeof path, "%s/victim.txt", dir);
+  if (mkdir(dir, 0700)) die("mkdir search-only directory");
+  write_raw(path, expected, sizeof(expected) - 1);
+  if (chmod(path, 0644) || chmod(dir, 0111) || chmod(ws, 0111))
+    die("set search-only permissions");
+
+  pid_t child = fork();
+  if (child < 0) die("fork search-only reader");
+  if (!child) {
+    if (geteuid() == 0 && (setgid(65534) || setuid(65534)))
+      die("drop search-only reader privileges");
+    char *result = call_read("search-only/victim.txt");
+    expect_read_content(result, expected);
+    free(result);
+    _exit(0);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child) die("wait search-only reader");
+  if (chmod(ws, 0700) || chmod(dir, 0700) || unlink(path) || rmdir(dir))
+    die("clean search-only directory");
+  if (!WIFEXITED(status) || WEXITSTATUS(status))
+    die("search-only directory read failed");
+}
+
 static void check_read_boundaries(const char *victim, const char *original) {
   if (setenv("MOTIRIS_WORKSPACE", "/", 1)) die("set root workspace");
   char args[PATH_MAX + 32];
@@ -684,6 +749,8 @@ int main(void) {
   check_root_ancestor_race(ws);
   check_skill_parent_race();
   write_raw(victim, original, sizeof(original) - 1);
+  check_root_path_forms(ws, victim, original);
+  check_search_only_directory(ws);
   check_read_churn(ws);
   check_read_boundaries(victim, original);
   if (setenv("MOTIRIS_WORKSPACE", ws, 1)) die("restore workspace");
