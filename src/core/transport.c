@@ -623,7 +623,8 @@ static int bytes_contain(const char *text, size_t length,
 
 /* Inspect only the bounded prefix which Linux can use for a script interpreter.
  * Native binaries need no further parsing; every inspection error fails closed. */
-static int curl_shebang_exposes_secret(const char *path, const char *secret) {
+static int curl_shebang_exposes_secret_at(const char *path, const char *secret,
+                                          int allow_env_wrapper) {
   char line[256];
   size_t length = 0;
   int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -646,7 +647,7 @@ static int curl_shebang_exposes_secret(const char *path, const char *secret) {
 
   size_t end = length;
   for (size_t i = 2; i < length; i++) {
-    if (line[i] == '\n' || line[i] == '\r') { end = i; break; }
+    if (line[i] == '\n') { end = i; break; }
   }
   size_t pos = 2;
   while (pos < end && (line[pos] == ' ' || line[pos] == '\t')) pos++;
@@ -665,7 +666,9 @@ static int curl_shebang_exposes_secret(const char *path, const char *secret) {
   if (bytes_contain(line + pos, end - pos, secret, secret_length)) return 1;
 
   /* Linux recursively expands script interpreters. Reject that ambiguous chain
-   * rather than allowing a deeper shebang to inject the credential into argv. */
+   * rather than allowing a deeper shebang to inject the credential into argv.
+   * CentOS implements /usr/bin/env as a coreutils shebang wrapper: inspect only
+   * that standard wrapper instead of mistaking env itself for a nested helper. */
   int interpreter_fd = open(interpreter_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
   if (interpreter_fd < 0) return -1;
   char magic[2];
@@ -682,7 +685,13 @@ static int curl_shebang_exposes_secret(const char *path, const char *secret) {
   }
   close(interpreter_fd);
   if (magic_length < sizeof magic) return -1;
-  return magic[0] == '#' && magic[1] == '!' ? 1 : 0;
+  if (magic[0] != '#' || magic[1] != '!') return 0;
+  if (!allow_env_wrapper || strcmp(interpreter_path, "/usr/bin/env")) return 1;
+  return curl_shebang_exposes_secret_at(interpreter_path, secret, 0);
+}
+
+static int curl_shebang_exposes_secret(const char *path, const char *secret) {
+  return curl_shebang_exposes_secret_at(path, secret, 1);
 }
 
 extern char **environ;

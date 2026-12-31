@@ -398,6 +398,27 @@ int main(int argc, char **argv) {
         raise AssertionError("could not build argv recorder:\n" + build.stderr)
 
     failures = []
+
+    # Linux ends a shebang at LF, not CR. A CR-prefixed optional argument must
+    # therefore be scanned all the way to LF before the native recorder can run.
+    cr_helper = root / "shebang-cr"
+    write_executable(cr_helper, "#!" + str(recorder) + " \r" + CANARY + "\n")
+    trace = root / "shebang-cr-argv.bin"
+    probe_env = env.copy()
+    probe_env.update({
+        "PATH": "/usr/bin:/bin",
+        "MOTIRIS_API_KEY": CANARY,
+        "MOTIRIS_CURL": str(cr_helper),
+        "SPAWN_ARGV_TRACE": str(trace),
+    })
+    proc = invoke(provider, probe_env, key=None)
+    observed = trace.read_bytes() if trace.exists() else b""
+    if CANARY.encode() in observed:
+        failures.append("shebang-cr-argv")
+    elif (proc.returncode <= 0 or trace.exists() or
+          "curl arguments would expose the selected credential" not in proc.stderr):
+        failures.append("shebang-cr-argv-not-fail-closed")
+
     for length in range(1, 8):
         secret = "ABCDEFG"[:length]
         for kind in ("url", "executable"):
