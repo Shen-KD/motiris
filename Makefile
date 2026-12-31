@@ -73,6 +73,7 @@ HDR = include/motiris.h
 src/harness/repl.o src/harness/tts.o: src/harness/tts.h
 src/tools/browser.o src/tools/subagent.o src/tools/childproc.o: \
 	src/tools/childproc.h
+src/tools/filetools.o: src/tools/workspace.h
 # Full-CLI request/history/transport code is I/O-bound; compact host objects
 # remain a build choice, not a CI gate. The strict probe stays -O2.
 src/core/agent.o src/core/transport.o src/core/checkpoint.o \

@@ -4,12 +4,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glob.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int fail_open_once;
@@ -22,8 +24,14 @@ static int fail_close_once;
 static int fail_rename_once;
 static int short_read_state;
 static int fail_malloc_after = -1;
+static int guard_enabled = 1;
+static int race_kind;
+static char race_target[PATH_MAX];
+static char race_backup[PATH_MAX];
+static char race_outside[PATH_MAX];
 
 static int filetools_test_open(const char *path, int flags, ...);
+static int filetools_test_openat(int dirfd, const char *path, int flags, ...);
 static int filetools_test_mkstemp(char *path);
 static ssize_t filetools_test_read(int fd, void *buffer, size_t count);
 static ssize_t filetools_test_write(int fd, const void *buffer, size_t count);
@@ -33,6 +41,7 @@ static int filetools_test_rename(const char *oldpath, const char *newpath);
 static void *filetools_test_malloc(size_t size);
 
 #define open filetools_test_open
+#define openat filetools_test_openat
 #define mkstemp filetools_test_mkstemp
 #define read filetools_test_read
 #define write filetools_test_write
@@ -42,6 +51,7 @@ static void *filetools_test_malloc(size_t size);
 #define malloc filetools_test_malloc
 #include "../src/tools/filetools.c"
 #undef open
+#undef openat
 #undef mkstemp
 #undef read
 #undef write
@@ -50,7 +60,22 @@ static void *filetools_test_malloc(size_t size);
 #undef rename
 #undef malloc
 
+static void race_replace(const char *path) {
+  if (!race_kind) return;
+  const char *leaf = strrchr(path, '/');
+  leaf = leaf ? leaf + 1 : path;
+  if ((race_kind == 1 && strcmp(leaf, "victim.txt")) ||
+      (race_kind == 2 && strcmp(leaf, "dir"))) return;
+  race_kind = 0;
+  if (rename(race_target, race_backup) ||
+      symlink(race_outside, race_target)) {
+    perror("race replacement hook");
+    exit(1);
+  }
+}
+
 static int filetools_test_open(const char *path, int flags, ...) {
+  race_replace(path);
   mode_t mode = 0;
   if (flags & O_CREAT) {
     va_list ap;
@@ -64,6 +89,19 @@ static int filetools_test_open(const char *path, int flags, ...) {
     return -1;
   }
   return (flags & O_CREAT) ? open(path, flags, mode) : open(path, flags);
+}
+
+static int filetools_test_openat(int dirfd, const char *path, int flags, ...) {
+  race_replace(path);
+  mode_t mode = 0;
+  if (flags & O_CREAT) {
+    va_list ap;
+    va_start(ap, flags);
+    mode = (mode_t)va_arg(ap, int);
+    va_end(ap);
+  }
+  return (flags & O_CREAT) ? openat(dirfd, path, flags, mode)
+                           : openat(dirfd, path, flags);
 }
 
 static int filetools_test_mkstemp(char *path) {
@@ -154,7 +192,7 @@ void motiris_register_tool(MotirisAgent *a, const MotirisTool *t) {
 
 int motiris_workspace_guard_enabled(const MotirisAgent *a) {
   (void)a;
-  return 0; /* match the unrestricted per-Agent default */
+  return guard_enabled;
 }
 
 int motiris_skill_file_readable(const char *canonical_path) {
@@ -378,6 +416,142 @@ static void check_atomic_fault(const char *victim, const char *original,
   reset_faults();
 }
 
+static void check_read_race(const char *ws, int kind) {
+  char outside[] = "/tmp/motiris-filetools-outside-XXXXXX";
+  if (!mkdtemp(outside)) die("mkdtemp outside");
+  char path[PATH_MAX + 16], olddir[PATH_MAX];
+  snprintf(race_outside, sizeof race_outside, "%s/victim.txt", outside);
+  write_raw(race_outside, "OUTSIDE-SECRET", 14);
+  if (kind == 1) {
+    snprintf(race_target, sizeof race_target, "%s/victim.txt", ws);
+    snprintf(race_backup, sizeof race_backup, "%s/victim.old", ws);
+    write_raw(race_target, "INSIDE", 6);
+  } else {
+    snprintf(race_target, sizeof race_target, "%s/dir", ws);
+    snprintf(race_backup, sizeof race_backup, "%s/dir.old", ws);
+    snprintf(path, sizeof path, "%s/victim.txt", race_target);
+    if (mkdir(race_target, 0700)) die("mkdir race directory");
+    write_raw(path, "INSIDE", 6);
+    snprintf(olddir, sizeof olddir, "%s", outside);
+    snprintf(race_outside, sizeof race_outside, "%s", outside);
+  }
+
+  race_kind = kind;
+  char *result = read_file_call(kind == 1
+      ? "{\"path\":\"victim.txt\"}" : "{\"path\":\"dir/victim.txt\"}", NULL);
+  if (race_kind) die("race replacement hook was not reached");
+  struct stat st;
+  if (lstat(race_target, &st) || !S_ISLNK(st.st_mode) ||
+      unlink(race_target) || rename(race_backup, race_target))
+    die("restore race replacement");
+  if (kind == 1)
+    expect_bytes(race_outside, "OUTSIDE-SECRET", 14);
+  else {
+    snprintf(path, sizeof path, "%s/victim.txt", olddir);
+    expect_bytes(path, "OUTSIDE-SECRET", 14);
+  }
+  expect_error(result);
+  if (strstr(result, "OUTSIDE-SECRET")) die("outside sentinel leaked");
+  free(result);
+
+  if (kind == 1) {
+    if (unlink(race_target) || unlink(race_outside)) die("clean final race");
+  } else {
+    snprintf(path, sizeof path, "%s/victim.txt", race_target);
+    if (unlink(path) || rmdir(race_target)) die("clean ancestor race");
+    snprintf(path, sizeof path, "%s/victim.txt", olddir);
+    if (unlink(path)) die("clean outside sentinel");
+  }
+  if (rmdir(outside)) die("rmdir outside");
+}
+
+static void check_read_boundaries(const char *victim, const char *original) {
+  if (setenv("MOTIRIS_WORKSPACE", "/", 1)) die("set root workspace");
+  char args[PATH_MAX + 32];
+  snprintf(args, sizeof args, "{\"path\":\"%s\"}", victim);
+  char *result = read_file_call(args, NULL);
+  expect_read_content(result, original);
+  free(result);
+
+  errno = 0;
+  if (motiris_workspace_open("/work", "/work-other/file", O_RDONLY) >= 0 ||
+      errno != EACCES) die("workspace prefix boundary");
+  char *longpath = malloc(PATH_MAX + 2);
+  if (!longpath) die("allocate long path");
+  longpath[0] = '/';
+  for (size_t i = 1; i < PATH_MAX + 1; i++) longpath[i] = i & 1 ? 'a' : '/';
+  for (size_t n = PATH_MAX - 1; n <= PATH_MAX + 1; n++) {
+    if (n > PATH_MAX - 1) longpath[n - 1] = (n - 1) & 1 ? 'a' : '/';
+    longpath[n] = '\0';
+    errno = 0;
+    int fd = motiris_workspace_open("/", longpath, O_RDONLY);
+    if (fd >= 0) close(fd);
+    if (n == PATH_MAX - 1 ? errno != ENOENT : errno != ENAMETOOLONG) {
+      fprintf(stderr, "PATH_MAX boundary n=%zu errno=%d\n", n, errno);
+      die("PATH_MAX boundary");
+    }
+  }
+  memset(longpath, 'w', PATH_MAX);
+  longpath[PATH_MAX] = '\0';
+  errno = 0;
+  if (motiris_workspace_open(longpath, "file", O_RDONLY) >= 0 ||
+      errno != ENAMETOOLONG) die("overlong workspace");
+  free(longpath);
+}
+
+static int open_fd_count(void) {
+  DIR *dir = opendir("/proc/self/fd");
+  if (!dir) die("open fd directory");
+  int count = 0;
+  while (readdir(dir)) count++;
+  closedir(dir);
+  return count;
+}
+
+static void check_read_churn(const char *ws) {
+  char outside[] = "/tmp/motiris-filetools-churn-XXXXXX";
+  if (!mkdtemp(outside)) die("mkdtemp churn outside");
+  char dir[PATH_MAX + 16], old[PATH_MAX + 16], path[PATH_MAX + 32];
+  snprintf(dir, sizeof dir, "%s/dir", ws);
+  snprintf(old, sizeof old, "%s/dir.old", ws);
+  if (mkdir(dir, 0700)) die("mkdir churn directory");
+  snprintf(path, sizeof path, "%s/victim.txt", dir);
+  write_raw(path, "INSIDE", 6);
+  snprintf(path, sizeof path, "%s/victim.txt", outside);
+  write_raw(path, "OUTSIDE-SECRET", 14);
+
+  pid_t child = fork();
+  if (child < 0) die("fork churn");
+  if (!child) {
+    for (int i = 0; i < 2000; i++) {
+      if (rename(dir, old) || symlink(outside, dir)) _exit(1);
+      if (unlink(dir) || rename(old, dir)) _exit(1);
+    }
+    _exit(0);
+  }
+  int fds = open_fd_count();
+  for (int i = 0; i < 500; i++) {
+    char *result = read_file_call("{\"path\":\"dir/victim.txt\"}", NULL);
+    cJSON *json = cJSON_Parse(result);
+    cJSON *content = cJSON_GetObjectItemCaseSensitive(json, "content");
+    if (content && (!cJSON_IsString(content) || strcmp(content->valuestring, "INSIDE")))
+      die("churn read changed content");
+    if (!content) expect_error(result);
+    if (strstr(result, "OUTSIDE-SECRET")) die("churn leaked sentinel");
+    cJSON_Delete(json);
+    free(result);
+  }
+  int status;
+  if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+      WEXITSTATUS(status)) die("churn worker failed");
+  if (open_fd_count() != fds) die("churn leaked file descriptors");
+  snprintf(path, sizeof path, "%s/victim.txt", outside);
+  expect_bytes(path, "OUTSIDE-SECRET", 14);
+  if (unlink(path)) die("clean churn sentinel");
+  snprintf(path, sizeof path, "%s/victim.txt", dir);
+  if (unlink(path) || rmdir(dir) || rmdir(outside)) die("clean churn directories");
+}
+
 int main(void) {
   char ws[] = "/tmp/motiris-filetools-unit-XXXXXX";
   if (!mkdtemp(ws)) die("mkdtemp");
@@ -390,6 +564,12 @@ int main(void) {
   write_raw(victim, original, sizeof(original) - 1);
 
   check_malformed(victim, original);
+  check_read_race(ws, 1);
+  check_read_race(ws, 2);
+  write_raw(victim, original, sizeof(original) - 1);
+  check_read_churn(ws);
+  check_read_boundaries(victim, original);
+  if (setenv("MOTIRIS_WORKSPACE", ws, 1)) die("restore workspace");
 
   char *result = call_write("victim.txt", "");
   expect_written(result);
